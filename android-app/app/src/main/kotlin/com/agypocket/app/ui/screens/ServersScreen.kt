@@ -1,10 +1,16 @@
 package com.agypocket.app.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalContext
+import com.agypocket.app.BuildConfig
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -78,11 +84,20 @@ fun ServersScreen(
     onSaveServer: (ServerProfile) -> Unit,
     onTogglePinServer: (String) -> Unit = {},
     onDeleteServer: (String) -> Unit,
+    onProbeLocalTermux: () -> Unit = {},
+    onCopyToast: (String) -> Unit = {},
     onProbeTlsFingerprint: (String, (Result<String>) -> Unit) -> Unit = { _, cb -> cb(Result.failure(Exception("未配置"))) }
 ) {
+    val context = LocalContext.current
     var editingProfile by remember { mutableStateOf<ServerProfile?>(null) }
     var isCreatingNew by remember { mutableStateOf(false) }
     var pendingDeleteServer by remember { mutableStateOf<ServerProfile?>(null) }
+
+    LaunchedEffect(Unit) {
+        if (BuildConfig.ENABLE_LOCAL_TERMUX) {
+            onProbeLocalTermux()
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -141,6 +156,114 @@ fun ServersScreen(
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // Lab Edition Exclusive: On-Device Termux Snapdragon High-Compute Local Node Panel
+            if (BuildConfig.ENABLE_LOCAL_TERMUX) {
+                item {
+                    val termuxCmd = "curl -fsSL https://raw.githubusercontent.com/Quanlucky/AGYPocket/main/server/deploy-termux.sh -o deploy-termux.sh && bash deploy-termux.sh"
+                    val hasLocalNode = state.servers.any { it.baseUrl.contains("127.0.0.1") || it.baseUrl.contains("localhost") }
+                    LiquidGlassSurface(
+                        shape = RoundedCornerShape(24.dp),
+                        alphaMultiplier = 1.02f,
+                        accentBorder = state.localTermuxOnline,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("本机 Termux 高算力节点 (Lab)", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+                                    Text("直连本机 127.0.0.1:8765，释放手机大内存跑 Verilator 与本地编译", fontSize = 11.5.sp, color = TextSecondary)
+                                }
+                                Surface(
+                                    color = if (state.localTermuxOnline) SuccessGreenSoft else SurfaceMuted,
+                                    shape = RoundedCornerShape(50),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .clickable { onProbeLocalTermux() }
+                                ) {
+                                    Text(
+                                        text = if (state.localTermuxOnline) "本机运行中" else "点击检测",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (state.localTermuxOnline) SuccessGreen else TextSecondary,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Surface(
+                                    color = PrimaryBlueSoft,
+                                    shape = RoundedCornerShape(50),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(50))
+                                        .clickable {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cm.setPrimaryClip(ClipData.newPlainText("Termux Deploy", termuxCmd))
+                                            onCopyToast("已复制 Termux 一键部署命令，去 Termux 粘贴执行即可")
+                                        }
+                                ) {
+                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 8.dp)) {
+                                        Text("复制部署命令", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = PrimaryBlue)
+                                    }
+                                }
+                                Surface(
+                                    color = SurfaceMuted.copy(alpha = 0.72f),
+                                    shape = RoundedCornerShape(50),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(50))
+                                        .clickable {
+                                            val launch = context.packageManager.getLaunchIntentForPackage("com.termux")
+                                            if (launch != null) {
+                                                context.startActivity(launch)
+                                            } else {
+                                                onCopyToast("未检测到 Termux，建议从 F-Droid 或 GitHub 安装最新版 Termux")
+                                            }
+                                        }
+                                ) {
+                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 8.dp)) {
+                                        Text("打开 Termux", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                                    }
+                                }
+                            }
+
+                            if (!hasLocalNode) {
+                                Button(
+                                    onClick = {
+                                        isCreatingNew = true
+                                        editingProfile = ServerProfile(
+                                            name = "本机 Termux 算力节点",
+                                            baseUrl = "http://127.0.0.1:8765",
+                                            token = "",
+                                            note = "本机 0 延迟大内存 Linux 节点 (agy-pocket-start)",
+                                            isPinned = true
+                                        )
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = SolidBlueButton),
+                                    shape = RoundedCornerShape(50),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(AppIcons.Plus, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("一键填入本机 127.0.0.1:8765 节点", fontSize = 12.sp, color = Color.White, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             val activeSrv = state.activeServer
             if (activeSrv != null) {
                 item {

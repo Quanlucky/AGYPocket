@@ -74,6 +74,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.agypocket.app.BuildConfig
 import com.agypocket.app.R
 import com.agypocket.app.ui.AppUiState
 import com.agypocket.app.ui.theme.AppIcons
@@ -644,10 +645,15 @@ fun SettingsScreen(
                             Spacer(Modifier.width(12.dp))
                             Column {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text("AGY Pocket", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+                                    Text(
+                                        text = if (BuildConfig.EDITION_TAG.isNotBlank()) "AGY Pocket ${BuildConfig.EDITION_TAG}" else "AGY Pocket",
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = TextPrimary
+                                    )
                                     Surface(color = PrimaryBlueSoft, shape = RoundedCornerShape(50)) {
                                         Text(
-                                            text = "v4.2",
+                                            text = "v${BuildConfig.VERSION_NAME}",
                                             fontSize = 10.5.sp,
                                             fontWeight = FontWeight.SemiBold,
                                             color = PrimaryBlue,

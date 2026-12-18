@@ -28,12 +28,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -192,13 +195,42 @@ private val INLINE_TOKEN_REGEX = Regex(
 
 private val SHELL_LANGS = setOf("bash", "sh", "shell", "zsh", "console", "terminal", "cmd", "powershell", "ps1")
 
+private val CLICKABLE_FILE_EXTS = setOf(
+    "v", "sv", "vh", "svh", "vcd", "py", "kt", "kts", "java", "c", "h", "cpp", "hpp", "cc",
+    "md", "markdown", "sh", "bash", "json", "yml", "yaml", "toml", "xml", "txt", "log",
+    "scala", "sbt", "rs", "go", "ts", "tsx", "js", "jsx", "css", "html", "mk", "cmake",
+    "gradle", "pro", "cfg", "ini", "conf", "csv", "sql", "tcl", "xdc", "sdc"
+)
+
+private val CLICKABLE_SPECIAL_FILES = setOf("makefile", "dockerfile", "cmakelists.txt", ".gitignore")
+
+private fun extractClickableFilePath(rawToken: String): String? {
+    val trimmed = rawToken.trim().trim('"', '\'')
+    if (trimmed.length !in 3..140) return null
+    if (trimmed.contains(' ') || trimmed.contains('\t') || trimmed.contains('\n')) return null
+    if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) return null
+    if (trimmed.any { it in "|&;><$*?[]{}()" }) return null
+    // Strip optional line suffix like `alu.v:42` or `alu.v#L42-L50`
+    val clean = trimmed.substringBefore('#').let { s ->
+        val idx = s.lastIndexOf(':')
+        if (idx > 2 && s.substring(idx + 1).all { it.isDigit() || it == '-' }) s.substring(0, idx) else s
+    }.replace('\\', '/').trimStart('/').removePrefix("./")
+    if (clean.isBlank()) return null
+    val baseName = clean.substringAfterLast('/').lowercase()
+    if (baseName in CLICKABLE_SPECIAL_FILES) return clean
+    val ext = baseName.substringAfterLast('.', "")
+    if (ext in CLICKABLE_FILE_EXTS && baseName.length > ext.length + 1) return clean
+    return null
+}
+
 private fun parseInlineMarkdown(
     text: String,
     primaryBlue: Color,
     primaryBlueSoft: Color,
     textPrimary: Color,
     textTertiary: Color,
-    codeFontSizeSp: Float
+    codeFontSizeSp: Float,
+    onOpenFilePath: ((String) -> Unit)? = null
 ): AnnotatedString = buildAnnotatedString {
     var cursor = 0
     for (match in INLINE_TOKEN_REGEX.findAll(text)) {
@@ -210,15 +242,36 @@ private fun parseInlineMarkdown(
         when {
             token.startsWith("`") && token.endsWith("`") && token.length >= 2 -> {
                 val inner = token.substring(1, token.length - 1)
-                withStyle(
-                    SpanStyle(
+                val clickablePath = if (onOpenFilePath != null) extractClickableFilePath(inner) else null
+                if (clickablePath != null && onOpenFilePath != null) {
+                    val linkStyle = SpanStyle(
                         fontFamily = FontFamily.Monospace,
                         fontSize = codeFontSizeSp.sp,
+                        fontWeight = FontWeight.Medium,
                         color = primaryBlue,
-                        background = primaryBlueSoft.copy(alpha = 0.72f)
+                        background = primaryBlueSoft.copy(alpha = 0.85f),
+                        textDecoration = TextDecoration.Underline
                     )
-                ) {
-                    append(" $inner ")
+                    withLink(
+                        LinkAnnotation.Clickable(
+                            tag = "file_path",
+                            styles = TextLinkStyles(style = linkStyle),
+                            linkInteractionListener = { onOpenFilePath(clickablePath) }
+                        )
+                    ) {
+                        append(" $inner ")
+                    }
+                } else {
+                    withStyle(
+                        SpanStyle(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = codeFontSizeSp.sp,
+                            color = primaryBlue,
+                            background = primaryBlueSoft.copy(alpha = 0.72f)
+                        )
+                    ) {
+                        append(" $inner ")
+                    }
                 }
             }
             (token.startsWith("**") && token.endsWith("**")) || (token.startsWith("__") && token.endsWith("__")) -> {
@@ -271,7 +324,8 @@ fun MarkdownContent(
     modifier: Modifier = Modifier,
     baseTextSizeSp: Float = 14.5f,
     onCopyCode: ((String) -> Unit)? = null,
-    onRunShellCode: ((String) -> Unit)? = null
+    onRunShellCode: ((String) -> Unit)? = null,
+    onOpenFilePath: ((String) -> Unit)? = null
 ) {
     val palette = LocalAppPalette.current
     val fontScale = LocalAppFontScale.current
@@ -292,8 +346,8 @@ fun MarkdownContent(
                         3 -> (scaledBase + 1.3f).sp
                         else -> (scaledBase + 0.5f).sp
                     }
-                    val annotated = remember(block.text, palette, inlineCodeSp) {
-                        parseInlineMarkdown(block.text, palette.primaryBlue, palette.primaryBlueSoft, palette.textPrimary, palette.textTertiary, inlineCodeSp)
+                    val annotated = remember(block.text, palette, inlineCodeSp, onOpenFilePath) {
+                        parseInlineMarkdown(block.text, palette.primaryBlue, palette.primaryBlueSoft, palette.textPrimary, palette.textTertiary, inlineCodeSp, onOpenFilePath)
                     }
                     Text(
                         text = annotated,
@@ -306,8 +360,8 @@ fun MarkdownContent(
                 }
 
                 is MdBlock.Paragraph -> {
-                    val annotated = remember(block.text, palette, inlineCodeSp) {
-                        parseInlineMarkdown(block.text, palette.primaryBlue, palette.primaryBlueSoft, palette.textPrimary, palette.textTertiary, inlineCodeSp)
+                    val annotated = remember(block.text, palette, inlineCodeSp, onOpenFilePath) {
+                        parseInlineMarkdown(block.text, palette.primaryBlue, palette.primaryBlueSoft, palette.textPrimary, palette.textTertiary, inlineCodeSp, onOpenFilePath)
                     }
                     Text(
                         text = annotated,
@@ -318,8 +372,8 @@ fun MarkdownContent(
                 }
 
                 is MdBlock.BulletItem -> {
-                    val annotated = remember(block.text, palette, inlineCodeSp) {
-                        parseInlineMarkdown(block.text, palette.primaryBlue, palette.primaryBlueSoft, palette.textPrimary, palette.textTertiary, inlineCodeSp)
+                    val annotated = remember(block.text, palette, inlineCodeSp, onOpenFilePath) {
+                        parseInlineMarkdown(block.text, palette.primaryBlue, palette.primaryBlueSoft, palette.textPrimary, palette.textTertiary, inlineCodeSp, onOpenFilePath)
                     }
                     Row(
                         modifier = Modifier
@@ -347,8 +401,8 @@ fun MarkdownContent(
                 }
 
                 is MdBlock.Quote -> {
-                    val annotated = remember(block.text, palette, inlineCodeSp) {
-                        parseInlineMarkdown(block.text, palette.primaryBlue, palette.primaryBlueSoft, palette.textPrimary, palette.textTertiary, inlineCodeSp)
+                    val annotated = remember(block.text, palette, inlineCodeSp, onOpenFilePath) {
+                        parseInlineMarkdown(block.text, palette.primaryBlue, palette.primaryBlueSoft, palette.textPrimary, palette.textTertiary, inlineCodeSp, onOpenFilePath)
                     }
                     Row(
                         modifier = Modifier

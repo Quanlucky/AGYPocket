@@ -11,10 +11,12 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -149,6 +151,8 @@ fun ChatScreen(
     onStopVoiceRecord: () -> Unit = {},
     onCancelVoiceRecord: () -> Unit = {},
     onRunShellCode: (String) -> Unit = {},
+    onOpenFilePath: (String) -> Unit = {},
+    onRegenerateMessage: (ChatMessage) -> Unit = {},
     onClearAttachment: () -> Unit,
     onAddSlashPrompt: (String, String, String) -> Unit,
     onDeleteSlashPrompt: (String) -> Unit,
@@ -168,6 +172,7 @@ fun ChatScreen(
     var showSlashMenu by remember { mutableStateOf(false) }
     var showAddSlashDialog by remember { mutableStateOf(false) }
     var shareTargetText by remember { mutableStateOf<String?>(null) }
+    var actionTargetMessage by remember { mutableStateOf<ChatMessage?>(null) }
     val listState = rememberLazyListState()
 
     // Receive prompt drafts pushed from File Viewer ("问 AI") or VCD Waveform Viewer!
@@ -420,6 +425,14 @@ fun ChatScreen(
                                 onRunShellCode = { cmd ->
                                     AppHaptics.confirm(view)
                                     onRunShellCode(cmd)
+                                },
+                                onOpenFilePath = { path ->
+                                    AppHaptics.tick(view)
+                                    onOpenFilePath(path)
+                                },
+                                onOpenActions = { target ->
+                                    AppHaptics.tap(view)
+                                    actionTargetMessage = target
                                 },
                                 onShare = { textToShare ->
                                     AppHaptics.tap(view)
@@ -1000,6 +1013,103 @@ fun ChatScreen(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp)
                     )
                 }
+            }
+        }
+    }
+
+    // Message Action Bottom Sheet (Long-press user bubble OR tap "操作" on AI reply)
+    val actMsg = actionTargetMessage
+    if (actMsg != null) {
+        ModalBottomSheet(
+            onDismissRequest = { actionTargetMessage = null },
+            containerColor = SurfaceWhite,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 30.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = if (actMsg.isUser) "我的消息操作" else "AI 回复操作",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary
+                )
+                Text(
+                    text = actMsg.text.replace("\n", " ").take(64),
+                    fontSize = 12.sp,
+                    color = TextTertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(2.dp))
+
+                if (actMsg.isUser) {
+                    val cleanPrompt = actMsg.text.lines().dropWhile { it.startsWith("[已附带") }.joinToString("\n").trim().ifBlank { actMsg.text }
+                    MessageActionRow(
+                        title = "编辑并重发",
+                        subtitle = "回填到输入框修改后再发送",
+                        onClick = {
+                            AppHaptics.tick(view)
+                            inputText = cleanPrompt
+                            actionTargetMessage = null
+                        }
+                    )
+                    MessageActionRow(
+                        title = "立即重新发送",
+                        subtitle = "原样再执行一次该指令",
+                        onClick = {
+                            AppHaptics.confirm(view)
+                            actionTargetMessage = null
+                            onSendPrompt(cleanPrompt)
+                        }
+                    )
+                } else {
+                    MessageActionRow(
+                        title = "重新生成本轮回复",
+                        subtitle = "重新向模型发送对应的上一条提问",
+                        onClick = {
+                            AppHaptics.confirm(view)
+                            actionTargetMessage = null
+                            onRegenerateMessage(actMsg)
+                        }
+                    )
+                    if (state.activeConversationId.isNotBlank()) {
+                        MessageActionRow(
+                            title = "从此处开分支继续",
+                            subtitle = "保留当前上下文创建独立分支对话",
+                            onClick = {
+                                AppHaptics.confirm(view)
+                                actionTargetMessage = null
+                                onForkConversation("分支 · ${actMsg.text.replace("\n", " ").take(14)}")
+                            }
+                        )
+                    }
+                    MessageActionRow(
+                        title = "分享 / 导出卡片与文档",
+                        subtitle = "生成高清液体玻璃长图或 .md 文件",
+                        onClick = {
+                            AppHaptics.tap(view)
+                            val txt = actMsg.text
+                            actionTargetMessage = null
+                            shareTargetText = txt
+                        }
+                    )
+                }
+                MessageActionRow(
+                    title = "复制全文",
+                    subtitle = "复制到系统剪贴板",
+                    onClick = {
+                        AppHaptics.confirm(view)
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("AGY Pocket", actMsg.text))
+                        onCopyToast("已复制到剪贴板")
+                        actionTargetMessage = null
+                    }
+                )
             }
         }
     }
@@ -1748,6 +1858,7 @@ private fun AttachOptionTile(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatBubble(
     msg: ChatMessage,
@@ -1755,6 +1866,8 @@ private fun ChatBubble(
     onCopy: (String) -> Unit,
     onCopyCode: (String) -> Unit,
     onRunShellCode: (String) -> Unit,
+    onOpenFilePath: (String) -> Unit,
+    onOpenActions: (ChatMessage) -> Unit,
     onShare: (String) -> Unit
 ) {
     val palette = LocalAppPalette.current
@@ -1774,7 +1887,7 @@ private fun ChatBubble(
     }
 
     if (msg.isUser) {
-        // Gemini App Style: right-aligned soft airy frosted pill (Light & Dark aware!)
+        // Gemini App Style: right-aligned soft airy frosted pill (Long-press for Edit/Resend/Copy!)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End
@@ -1789,17 +1902,21 @@ private fun ChatBubble(
                 color = palette.userBubbleBg.copy(alpha = 0.92f),
                 shape = userShape,
                 border = BorderStroke(1.dp, palette.userBubbleBorder.copy(alpha = 0.75f)),
-                modifier = Modifier.widthIn(max = 310.dp)
-            ) {
-                SelectionContainer {
-                    Text(
-                        text = msg.text,
-                        fontSize = (15f * fontScale).sp,
-                        lineHeight = (22f * fontScale).sp,
-                        color = TextPrimary,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                modifier = Modifier
+                    .widthIn(max = 310.dp)
+                    .clip(userShape)
+                    .combinedClickable(
+                        onClick = {},
+                        onLongClick = { onOpenActions(msg) }
                     )
-                }
+            ) {
+                Text(
+                    text = msg.text,
+                    fontSize = (15f * fontScale).sp,
+                    lineHeight = (22f * fontScale).sp,
+                    color = TextPrimary,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                )
             }
         }
     } else {
@@ -1837,6 +1954,7 @@ private fun ChatBubble(
                                 baseTextSizeSp = 15.0f,
                                 onCopyCode = onCopyCode,
                                 onRunShellCode = onRunShellCode,
+                                onOpenFilePath = onOpenFilePath,
                                 modifier = Modifier.fillMaxWidth()
                             )
                         }
@@ -1870,7 +1988,12 @@ private fun ChatBubble(
                     } else if (msg.text.isNotBlank()) {
                         Spacer(Modifier.height(10.dp))
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .combinedClickable(
+                                    onClick = {},
+                                    onLongClick = { onOpenActions(msg) }
+                                ),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -1884,7 +2007,17 @@ private fun ChatBubble(
                                     Text(msg.meta, color = TextTertiary, fontSize = 11.sp)
                                 }
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "操作",
+                                    color = TextSecondary,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { onOpenActions(msg) }
+                                        .padding(horizontal = 6.dp, vertical = 3.dp)
+                                )
                                 Text(
                                     text = "分享",
                                     color = TextSecondary,
@@ -1910,6 +2043,27 @@ private fun ChatBubble(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun MessageActionRow(
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = SurfaceMuted.copy(alpha = 0.52f),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable { onClick() }
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp)) {
+            Text(title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+            Text(subtitle, fontSize = 11.5.sp, color = TextSecondary)
         }
     }
 }

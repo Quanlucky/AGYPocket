@@ -101,6 +101,7 @@ import com.agypocket.app.model.ConversationItem
 import com.agypocket.app.ui.AppUiState
 import com.agypocket.app.ui.AppViewModel
 import com.agypocket.app.ui.screens.ChatScreen
+import com.agypocket.app.ui.screens.ProjectFileAndVcdOverlays
 import com.agypocket.app.ui.screens.ProjectsScreen
 import com.agypocket.app.ui.screens.ServersScreen
 import com.agypocket.app.ui.screens.SettingsScreen
@@ -485,6 +486,8 @@ class MainActivity : ComponentActivity() {
                                                     vm.showToast("请先在「文件与代码」里选择一个项目目录再运行命令")
                                                 }
                                             },
+                                            onOpenFilePath = { path -> vm.openFileFromChat(path) },
+                                            onRegenerateMessage = { msg -> vm.regenerateAssistantMessage(msg) },
                                             onClearAttachment = { vm.clearPendingAttachment() },
                                             onAddSlashPrompt = { cmd, lbl, body -> vm.addCustomSlashPrompt(cmd, lbl, body) },
                                             onDeleteSlashPrompt = { id -> vm.deleteCustomSlashPrompt(id) },
@@ -542,6 +545,8 @@ class MainActivity : ComponentActivity() {
                                             onSaveServer = { vm.saveServerProfile(it) },
                                             onTogglePinServer = { vm.togglePinServer(it) },
                                             onDeleteServer = { vm.deleteServerProfile(it) },
+                                            onProbeLocalTermux = { vm.probeLocalTermux() },
+                                            onCopyToast = { vm.showToast(it) },
                                             onProbeTlsFingerprint = { url, cb -> vm.probeTlsFingerprint(url, cb) }
                                         )
                                         3 -> SettingsScreen(
@@ -604,6 +609,19 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
+
+                        // Global File Syntax Viewer / Inline Cloud Editor & 120Hz VCD Waveform Overlays
+                        // Shared seamlessly across BOTH ChatScreen (clickable inline file paths!) and ProjectsScreen!
+                        ProjectFileAndVcdOverlays(
+                            state = state,
+                            onSaveFile = { path, content -> vm.saveOpenFile(path, content) },
+                            onCloseFile = { vm.closeFileViewer() },
+                            onCloseVcd = { vm.closeVcdWaveform() },
+                            onAskAiPrompt = { prompt ->
+                                vm.setPromptDraft(prompt)
+                                currentPage = 0
+                            }
+                        )
                     }
                 }
             }
@@ -733,6 +751,18 @@ private fun AntigravitySidebarDrawer(
                     )
                     Spacer(Modifier.width(10.dp))
                     Text("Antigravity", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+                    if (BuildConfig.EDITION_TAG.isNotBlank()) {
+                        Spacer(Modifier.width(6.dp))
+                        Surface(color = PrimaryBlueSoft, shape = RoundedCornerShape(50)) {
+                            Text(
+                                text = BuildConfig.EDITION_TAG,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = PrimaryBlue,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {

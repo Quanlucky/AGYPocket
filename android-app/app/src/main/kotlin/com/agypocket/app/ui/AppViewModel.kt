@@ -111,6 +111,7 @@ data class AppUiState(
     val isStreaming: Boolean = false,
     val isReconnectingStream: Boolean = false,
     val activeRunId: String = "",
+    val localTermuxOnline: Boolean = false,
     val snackbarMessage: String? = null
 ) {
     val activeServer: ServerProfile?
@@ -613,16 +614,63 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openFile(relPath: String, project: String = _state.value.activeProject) {
         val server = _state.value.activeServer ?: return
-        if (project.isBlank()) return
+        val targetProject = project.ifBlank { _state.value.projects.firstOrNull()?.name ?: "" }
+        if (targetProject.isBlank()) {
+            showToast("当前未选中项目，请先在侧边栏进入一个项目目录")
+            return
+        }
         viewModelScope.launch {
             _state.update { it.copy(isBusyProjectOp = true) }
-            val res = client.fetchFileContent(server, project, relPath)
+            val res = client.fetchFileSmart(server, targetProject, relPath)
             _state.update { it.copy(isBusyProjectOp = false) }
-            res.onSuccess { content ->
-                _state.update { it.copy(viewingFilePath = relPath, viewingFileContent = content) }
+            res.onSuccess { (resolvedPath, content) ->
+                if (_state.value.activeProject.isBlank()) {
+                    store.setActiveProject(targetProject)
+                    _state.update { it.copy(activeProject = targetProject) }
+                }
+                _state.update { it.copy(viewingFilePath = resolvedPath, viewingFileContent = content) }
             }.onFailure { err ->
                 showToast("打开文件失败：${err.message}")
             }
+        }
+    }
+
+    fun openFileFromChat(rawPath: String) {
+        val clean = rawPath.trim()
+        if (clean.isBlank()) return
+        if (clean.endsWith(".vcd", ignoreCase = true)) {
+            openVcdWaveform(clean)
+        } else {
+            openFile(clean)
+        }
+    }
+
+    fun regenerateAssistantMessage(aiMessage: ChatMessage) {
+        if (_state.value.isStreaming) {
+            showToast("当前有任务正在输出，请先停止再重新生成")
+            return
+        }
+        val msgs = _state.value.messages
+        val idx = msgs.indexOfFirst { it.id == aiMessage.id }
+        val prevUser = if (idx > 0) {
+            msgs.subList(0, idx).lastOrNull { it.isUser }
+        } else {
+            msgs.lastOrNull { it.isUser }
+        }
+        val prompt = prevUser?.text?.trim().orEmpty()
+        if (prompt.isBlank()) {
+            showToast("未找到对应的提问内容")
+            return
+        }
+        // Strip leading attachment label if any before re-sending
+        val cleanPrompt = prompt.lines().dropWhile { it.startsWith("[已附带") }.joinToString("\n").trim().ifBlank { prompt }
+        sendPrompt(cleanPrompt)
+    }
+
+    fun probeLocalTermux() {
+        viewModelScope.launch {
+            val online = client.probeLocalTermuxGateway()
+            _state.update { it.copy(localTermuxOnline = online) }
         }
     }
 

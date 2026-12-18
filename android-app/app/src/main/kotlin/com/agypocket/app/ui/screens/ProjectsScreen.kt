@@ -1079,6 +1079,100 @@ fun ProjectsScreen(
         )
     }
 
+    if (state.viewingDiffText != null) {
+        AlertDialog(
+            onDismissRequest = onCloseDiff,
+            containerColor = SurfaceWhite,
+            shape = RoundedCornerShape(24.dp),
+            title = { Text("Git 代码改动 (Diff)", fontWeight = FontWeight.Bold) },
+            text = {
+                Box(
+                    modifier = Modifier
+                        .height(380.dp)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(CodeBgLight)
+                        .verticalScroll(rememberScrollState())
+                        .horizontalScroll(rememberScrollState())
+                        .padding(8.dp)
+                ) {
+                    SelectionContainer {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            state.viewingDiffText.lines().forEach { line ->
+                                val isFileHeader = line.startsWith("diff --git") || line.startsWith("===")
+                                val (bg, fg) = when {
+                                    isFileHeader -> PrimaryBlueSoft to PrimaryBlue
+                                    line.startsWith("+") && !line.startsWith("+++") -> DiffAddBg to DiffAddText
+                                    line.startsWith("-") && !line.startsWith("---") -> DiffDelBg to DiffDelText
+                                    line.startsWith("@@") -> SurfaceMuted to PrimaryBlue
+                                    else -> CodeBgLight to CodeTextLight
+                                }
+                                Text(
+                                    text = line.ifEmpty { " " },
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    lineHeight = 16.sp,
+                                    fontWeight = if (isFileHeader || line.startsWith("@@")) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = fg,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(bg)
+                                        .padding(horizontal = 6.dp, vertical = if (isFileHeader) 3.dp else 0.5.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = onCloseDiff) { Text("关闭") }
+            }
+        )
+    }
+
+    if (state.execOutputText != null) {
+        AlertDialog(
+            onDismissRequest = onCloseExecOutput,
+            containerColor = SurfaceWhite,
+            shape = RoundedCornerShape(24.dp),
+            title = { Text("执行结果", fontWeight = FontWeight.Bold) },
+            text = {
+                Box(
+                    modifier = Modifier
+                        .height(320.dp)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(CodeBgLight)
+                        .verticalScroll(rememberScrollState())
+                        .padding(10.dp)
+                ) {
+                    SelectionContainer {
+                        Text(
+                            text = state.execOutputText,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.5.sp,
+                            lineHeight = 17.sp,
+                            color = CodeTextLight
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = onCloseExecOutput) { Text("知道了") }
+            }
+        )
+    }
+}
+
+@Composable
+fun ProjectFileAndVcdOverlays(
+    state: AppUiState,
+    onSaveFile: (String, String) -> Unit,
+    onCloseFile: () -> Unit,
+    onCloseVcd: () -> Unit,
+    onAskAiPrompt: (String) -> Unit
+) {
+    val view = LocalView.current
     if (state.viewingFilePath != null && state.viewingFileContent != null) {
         val isMarkdownFile = remember(state.viewingFilePath) {
             val lower = state.viewingFilePath.lowercase()
@@ -1266,90 +1360,6 @@ fun ProjectsScreen(
             onAskAiWithSnapshot = { snapshotPrompt ->
                 onCloseVcd()
                 onAskAiPrompt(snapshotPrompt)
-            }
-        )
-    }
-
-    if (state.viewingDiffText != null) {
-        AlertDialog(
-            onDismissRequest = onCloseDiff,
-            containerColor = SurfaceWhite,
-            shape = RoundedCornerShape(24.dp),
-            title = { Text("Git 代码改动 (Diff)", fontWeight = FontWeight.Bold) },
-            text = {
-                Box(
-                    modifier = Modifier
-                        .height(380.dp)
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(CodeBgLight)
-                        .verticalScroll(rememberScrollState())
-                        .horizontalScroll(rememberScrollState())
-                        .padding(8.dp)
-                ) {
-                    SelectionContainer {
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            state.viewingDiffText.lines().forEach { line ->
-                                val isFileHeader = line.startsWith("diff --git") || line.startsWith("===")
-                                val (bg, fg) = when {
-                                    isFileHeader -> PrimaryBlueSoft to PrimaryBlue
-                                    line.startsWith("+") && !line.startsWith("+++") -> DiffAddBg to DiffAddText
-                                    line.startsWith("-") && !line.startsWith("---") -> DiffDelBg to DiffDelText
-                                    line.startsWith("@@") -> SurfaceMuted to PrimaryBlue
-                                    else -> CodeBgLight to CodeTextLight
-                                }
-                                Text(
-                                    text = line.ifEmpty { " " },
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.sp,
-                                    lineHeight = 16.sp,
-                                    fontWeight = if (isFileHeader || line.startsWith("@@")) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = fg,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .background(bg)
-                                        .padding(horizontal = 6.dp, vertical = if (isFileHeader) 3.dp else 0.5.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = onCloseDiff) { Text("关闭") }
-            }
-        )
-    }
-
-    if (state.execOutputText != null) {
-        AlertDialog(
-            onDismissRequest = onCloseExecOutput,
-            containerColor = SurfaceWhite,
-            shape = RoundedCornerShape(24.dp),
-            title = { Text("执行结果", fontWeight = FontWeight.Bold) },
-            text = {
-                Box(
-                    modifier = Modifier
-                        .height(320.dp)
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(CodeBgLight)
-                        .verticalScroll(rememberScrollState())
-                        .padding(10.dp)
-                ) {
-                    SelectionContainer {
-                        Text(
-                            text = state.execOutputText,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.5.sp,
-                            lineHeight = 17.sp,
-                            color = CodeTextLight
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = onCloseExecOutput) { Text("知道了") }
             }
         )
     }

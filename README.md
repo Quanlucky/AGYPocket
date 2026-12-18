@@ -20,6 +20,7 @@
 * **多模态原声语音 & 附件直传**：
   * 内置轻量原生 AAC 录音条，直接把原声语音发给 Gemini 多模态模型听懂（绕过系统语音转文字乱码，专业术语准确识别）；支持相册图片、拍照、代码/PDF 文档与音频上传。
 * **完整移动端代码、终端与硬件工具链**：
+  * **对话高频效率打磨**：长按消息支持编辑重发、重新生成、从当前步开分支；AI 回复中的代码路径（如 `` `alu.v` ``、`` `PROGRESS.md` ``、`` `dump.vcd` ``）直接点击即弹出代码高亮编辑器或波形查看器。
   * **分支对话**：同步桌面端对话与分支，支持在手机开分支与合并结论回主对话。
   * **多 Google 账号秒切**：按主机隔离存储凭据，额度不足时手机直接切换备用账号。
   * **代码块一键复制 & `▶ 运行`**：Shell 代码块一键直达实时流式终端（支持 `Ctrl+C` 中断）。
@@ -36,6 +37,7 @@ AGYPocket/
 ├── server/
 │   ├── server.py                 # 零依赖 Python 3 HTTP/HTTPS + SSE 轻量网关 (~20MB RAM)
 │   ├── deploy-ubuntu.sh          # Ubuntu / Debian 一键部署脚本 (systemd + 1GB VPS 内存保护)
+│   ├── deploy-termux.sh          # Android Termux 本机高算力 Linux 节点一键部署脚本 (Lab 版)
 │   ├── setup-syncthing-ubuntu.sh # 可选：低内存 Syncthing 双向同步部署脚本
 │   ├── export_desktop_mirror.py  # 可选：同步电脑 Antigravity 桌面端历史对话镜像
 │   └── config.example.json       # 服务端配置文件模板
@@ -86,12 +88,13 @@ sudo systemctl restart agy-pocket
 
 ## 自行编译 Android APK
 
-需要 **JDK 17** 与 **Android SDK (API 36)**：
+需要 **JDK 17** 与 **Android SDK (API 36)**，支持同时构建稳定版（`com.agypocket.app`）与可并存安装的本机 Termux 实验版（`com.agypocket.lab`）：
 
 ```bash
 cd android-app
-./gradlew assembleRelease
-# 输出路径：android-app/app/build/outputs/apk/release/app-release.apk
+./gradlew assembleStableRelease assembleLabRelease
+# 稳定版：android-app/app/build/outputs/apk/stable/release/app-stable-release.apk
+# Lab 版：android-app/app/build/outputs/apk/lab/release/app-lab-release.apk
 ```
 
 ---

@@ -332,6 +332,9 @@ class GatewayClient {
         }
 
     suspend fun fetchFileContent(server: ServerProfile, project: String, relPath: String): Result<String> =
+        fetchFileSmart(server, project, relPath).map { it.second }
+
+    suspend fun fetchFileSmart(server: ServerProfile, project: String, relPath: String): Result<Pair<String, String>> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val encodedPath = URLEncoder.encode(relPath, "UTF-8")
@@ -339,9 +342,25 @@ class GatewayClient {
                 if (code !in 200..299) {
                     throw IllegalStateException(json.optString("error", "读取文件失败"))
                 }
-                json.optString("content", "")
+                val resolved = json.optString("path", relPath).ifBlank { relPath }
+                resolved to json.optString("content", "")
             }
         }
+
+    suspend fun probeLocalTermuxGateway(): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            val conn = (URL("http://127.0.0.1:8765/health").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 1200
+                readTimeout = 1200
+                requestMethod = "GET"
+            }
+            try {
+                conn.responseCode in 200..299
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrDefault(false)
+    }
 
     suspend fun saveFileContent(server: ServerProfile, project: String, relPath: String, content: String): Result<Unit> =
         withContext(Dispatchers.IO) {

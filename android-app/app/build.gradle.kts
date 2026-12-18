@@ -11,8 +11,27 @@ android {
     applicationId = "com.agypocket.app"
     minSdk = 26
     targetSdk = 36
-    versionCode = 17
-    versionName = "4.2"
+    versionCode = 18
+    versionName = "4.3"
+  }
+
+  flavorDimensions += "edition"
+  productFlavors {
+    create("stable") {
+      dimension = "edition"
+      applicationId = "com.agypocket.app"
+      resValue("string", "app_name", "AGY Pocket")
+      buildConfigField("boolean", "ENABLE_LOCAL_TERMUX", "false")
+      buildConfigField("String", "EDITION_TAG", "\"\"")
+    }
+    create("lab") {
+      dimension = "edition"
+      applicationId = "com.agypocket.lab"
+      versionNameSuffix = "-lab"
+      resValue("string", "app_name", "AGY Pocket Lab")
+      buildConfigField("boolean", "ENABLE_LOCAL_TERMUX", "true")
+      buildConfigField("String", "EDITION_TAG", "\"Lab\"")
+    }
   }
 
   buildTypes {
@@ -31,7 +50,8 @@ android {
   buildFeatures {
     compose = true
     aidl = false
-    buildConfig = false
+    buildConfig = true
+    resValues = true
     shaders = false
   }
 

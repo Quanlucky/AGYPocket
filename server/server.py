@@ -1788,6 +1788,36 @@ def list_project_files(project_dir: Path, max_files: int = 300) -> list[dict[str
     return result
 
 
+def resolve_project_file_smart(pdir: Path, rel: str) -> tuple[Path | None, str]:
+    """Resolve an exact relative path, or fuzzy-match a bare filename / suffix inside project root."""
+    clean = (rel or "").strip().replace("\\", "/").lstrip("./")
+    if not clean:
+        return None, ""
+    direct = (pdir / clean).resolve()
+    try:
+        rel_direct = direct.relative_to(pdir)
+        if direct.is_file():
+            return direct, rel_direct.as_posix()
+    except ValueError:
+        return None, ""
+
+    # Smart fallback for bare filenames or suffix paths mentioned in chat (e.g. `alu.v`, `ChatScreen.kt`)
+    ignore = {".git", "node_modules", "build", ".gradle", "__pycache__", ".idea", ".vscode", "obj_dir"}
+    target_suffix = "/" + clean
+    checked = 0
+    for root, dirs, files in os.walk(pdir):
+        dirs[:] = sorted([d for d in dirs if d not in ignore])
+        for fn in sorted(files):
+            checked += 1
+            if checked > 2000:
+                return None, ""
+            full = Path(root) / fn
+            rel_posix = full.relative_to(pdir).as_posix()
+            if rel_posix == clean or rel_posix.endswith(target_suffix) or fn == clean:
+                return full, rel_posix
+    return None, ""
+
+
 class GatewayHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -2073,20 +2103,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 if not rel:
                     self._send_json({"error": "缺少 path 参数"}, status=400)
                     return
-                target = (pdir / rel).resolve()
-                try:
-                    target.relative_to(pdir)
-                except ValueError:
-                    self._send_json({"error": "路径越界"}, status=400)
-                    return
-                if not target.is_file():
-                    self._send_json({"error": "文件不存在"}, status=404)
+                target, resolved_rel = resolve_project_file_smart(pdir, rel)
+                if target is None:
+                    self._send_json({"error": f"文件不存在: {rel}"}, status=404)
                     return
                 if target.stat().st_size > 512 * 1024:
                     self._send_json({"error": "文件超过 512KB，暂不支持直接预览"}, status=413)
                     return
                 content = target.read_text(encoding="utf-8", errors="replace")
-                self._send_json({"path": rel, "content": content})
+                self._send_json({"path": resolved_rel, "content": content})
                 return
 
             if action == "vcd":
@@ -2094,18 +2119,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 if not rel:
                     self._send_json({"ok": False, "error": "缺少 path 参数"}, status=400)
                     return
-                target = (pdir / rel).resolve()
-                try:
-                    target.relative_to(pdir)
-                except ValueError:
-                    self._send_json({"ok": False, "error": "路径越界"}, status=400)
-                    return
-                if not target.is_file():
-                    self._send_json({"ok": False, "error": "波形文件不存在"}, status=404)
+                target, resolved_rel = resolve_project_file_smart(pdir, rel)
+                if target is None:
+                    self._send_json({"ok": False, "error": f"波形文件不存在: {rel}"}, status=404)
                     return
                 try:
                     parsed_vcd = parse_vcd_file(target)
-                    parsed_vcd["path"] = rel
+                    parsed_vcd["path"] = resolved_rel
                     self._send_json(parsed_vcd)
                 except Exception as e:
                     self._send_json({"ok": False, "error": f"解析 VCD 波形失败: {e}"}, status=500)
