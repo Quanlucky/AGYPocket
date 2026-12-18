@@ -1,0 +1,27 @@
+# Android / Gradle build outputs
+*.apk
+*.aab
+*.ap_
+*.dex
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/local.properties
+android-app/.idea/
+*.iml
+
+# Python / Server runtime & secrets
+__pycache__/
+*.pyc
+*.pyo
+server/config.json
+server/tls/
+*.pem
+*.key
+
+# Local personal sync scripts & state
+*_manual.bat
+.agy-sync/
+.agy-pocket/
+.DS_Store
+Thumbs.db
