@@ -3,10 +3,17 @@ set -euo pipefail
 
 # ==============================================================================
 # AGY Pocket — Linux 云端服务器 Syncthing 一键部署脚本
-# 针对 1GB RAM + 2GB Swap 优化（Nice=15 + 内存保护，不影响 Xray / 3X-UI）
+# 针对 1GB RAM + 2GB Swap 优化（Nice=15 + 内存保护，不影响其他服务）
+# 用法：./setup-syncthing-ubuntu.sh <YOUR_PC_SYNCTHING_DEVICE_ID>
 # ==============================================================================
 
-WIN_DEVICE_ID="LDRWR5Q-2OWSEHE-LE3WMSH-XPZ6DLN-UGJ7QX6-XUWH3EJ-B6FOMCN-GJE5RQX"
+WIN_DEVICE_ID="${1:-${SYNCTHING_PEER_ID:-}}"
+if [[ -z "${WIN_DEVICE_ID}" ]]; then
+  echo "[!] 请传入电脑端 Syncthing 设备 ID，例如："
+  echo "    bash setup-syncthing-ubuntu.sh XXXXXXX-XXXXXXX-XXXXXXX-XXXXXXX-XXXXXXX-XXXXXXX-XXXXXXX-XXXXXXX"
+  echo "    或先设置环境变量 SYNCTHING_PEER_ID 后再运行。"
+  exit 1
+fi
 RUN_USER="${SUDO_USER:-$(whoami)}"
 RUN_HOME="$(eval echo "~${RUN_USER}")"
 PROJECTS_DIR="${RUN_HOME}/projects"
@@ -31,18 +38,17 @@ echo "[2/5] 初始化目录与 .stignore（排除 .git 与大缓存，绝不碰 
 mkdir -p "${PROJECTS_DIR}/.agy-sync/cloud_notes" "${PROJECTS_DIR}/.agy-sync/desktop_mirror"
 cat > "${PROJECTS_DIR}/.stignore" <<'EOF'
 // AGY Pocket Syncthing 忽略规则（双端通用）
-/chuanban-antigravity-theme-patch
-/_temp_img_crops
 /.tools
 /.agy-pocket
 /AGYPocket/android-app/build
 /AGYPocket/android-app/app/build
 /AGYPocket/android-app/.gradle
 /AGYPocket/android-app/.kotlin
+/AGYPocket/server/config.json
 /AGYPocket/server/config.windows.json
 /AGYPocket/*.apk
 
-// 排除 .git 目录：防止跨系统冲突，保证 GitHub push 仅在 Windows 电脑端操作
+// 排除 .git 目录：防止跨系统冲突，保证 Git Push 仅在电脑端操作
 **/.git
 .git
 
@@ -132,7 +138,7 @@ PYEOF
 
 ${SUDO} chown -R "${RUN_USER}:${RUN_USER}" "${ST_CONFIG_DIR}"
 
-echo "[4/5] 配置低优先级 systemd 服务（保护 Xray 与 agy-pocket）..."
+echo "[4/5] 配置低优先级 systemd 服务（保护轻量主机内存）..."
 ${SUDO} tee /etc/systemd/system/syncthing-agy.service >/dev/null <<EOF
 [Unit]
 Description=Syncthing Auto-Sync for AGY Pocket
@@ -149,7 +155,7 @@ ExecStart=${ST_EXEC}
 Restart=on-failure
 RestartSec=5
 
-# 低优先级+低内存保护：绝不拖慢 Xray / 3X-UI，把闲置内存压到 ~40-60MB
+# 低优先级+低内存保护：将闲置内存控制在 ~40-60MB
 Nice=15
 CPUQuota=40%
 MemoryHigh=80M
@@ -176,6 +182,6 @@ echo "  云端服务器设备 ID（复制下面这串回电脑端配对）："
 echo ""
 echo "    ${LINUX_DEVICE_ID}"
 echo ""
-echo "  提示：建议在 Azure 网络(NSG) 放行 TCP+UDP 22000 端口以获得直连高速同步"
+echo "  提示：建议在云服务器安全组/防火墙放行 TCP+UDP 22000 端口以获得直连高速同步"
 echo "       （不开端口也会自动走 Syncthing 加密中继同步）。"
 echo "============================================================"

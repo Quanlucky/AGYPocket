@@ -27,6 +27,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -38,6 +39,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.constrainHeight
+import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agypocket.app.ui.theme.BorderHairline
@@ -50,7 +54,6 @@ import com.agypocket.app.ui.theme.PrimaryBlueSoft
 import com.agypocket.app.ui.theme.SuccessGreen
 import com.agypocket.app.ui.theme.SuccessGreenSoft
 import com.agypocket.app.ui.theme.SurfaceMuted
-import com.agypocket.app.ui.theme.SurfaceWhite
 import com.agypocket.app.ui.theme.TextPrimary
 import com.agypocket.app.ui.theme.TextSecondary
 import com.agypocket.app.ui.theme.TextTertiary
@@ -511,62 +514,14 @@ fun MarkdownContent(
                 is MdBlock.Table -> {
                     val colCount = maxOf(block.headers.size, block.rows.maxOfOrNull { it.size } ?: 0)
                     if (colCount > 0) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .border(1.dp, BorderHairline, RoundedCornerShape(12.dp))
-                                .horizontalScroll(rememberScrollState())
-                        ) {
-                            // Header Row
-                            Row(
-                                modifier = Modifier
-                                    .background(SurfaceMuted.copy(alpha = 0.8f))
-                                    .padding(vertical = 7.dp, horizontal = 8.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                for (c in 0 until colCount) {
-                                    val cell = block.headers.getOrElse(c) { "" }
-                                    val ann = remember(cell, palette, inlineCodeSp) {
-                                        parseInlineMarkdown(cell, palette.primaryBlue, palette.primaryBlueSoft, palette.textPrimary, palette.textTertiary, inlineCodeSp)
-                                    }
-                                    Text(
-                                        text = ann,
-                                        fontSize = (12f * fontScale).sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = TextPrimary,
-                                        modifier = Modifier.widthIn(min = 72.dp, max = 180.dp)
-                                    )
-                                }
-                            }
-                            HorizontalDivider(color = BorderHairline)
-                            // Data Rows
-                            block.rows.forEachIndexed { rIdx, rowCells ->
-                                Row(
-                                    modifier = Modifier
-                                        .background(if (rIdx % 2 == 1) palette.tableRowAltBg else SurfaceWhite)
-                                        .padding(vertical = 6.dp, horizontal = 8.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    for (c in 0 until colCount) {
-                                        val cell = rowCells.getOrElse(c) { "" }
-                                        val ann = remember(cell, palette, inlineCodeSp) {
-                                            parseInlineMarkdown(cell, palette.primaryBlue, palette.primaryBlueSoft, palette.textPrimary, palette.textTertiary, inlineCodeSp)
-                                        }
-                                        Text(
-                                            text = ann,
-                                            fontSize = (12f * fontScale).sp,
-                                            lineHeight = (17f * fontScale).sp,
-                                            color = TextSecondary,
-                                            modifier = Modifier.widthIn(min = 72.dp, max = 180.dp)
-                                        )
-                                    }
-                                }
-                                if (rIdx < block.rows.lastIndex) {
-                                    HorizontalDivider(color = BorderHairline.copy(alpha = 0.55f))
-                                }
-                            }
-                        }
+                        MarkdownTable(
+                            headers = block.headers,
+                            rows = block.rows,
+                            colCount = colCount,
+                            fontScale = fontScale,
+                            inlineCodeSp = inlineCodeSp,
+                            onOpenFilePath = onOpenFilePath
+                        )
                     }
                 }
 
@@ -575,6 +530,208 @@ fun MarkdownContent(
                         color = BorderHairline,
                         modifier = Modifier.padding(vertical = 3.dp)
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MarkdownTable(
+    headers: List<String>,
+    rows: List<List<String>>,
+    colCount: Int,
+    fontScale: Float,
+    inlineCodeSp: Float,
+    onOpenFilePath: ((String) -> Unit)?
+) {
+    val palette = LocalAppPalette.current
+    val headerAnnotated = remember(headers, colCount, palette, inlineCodeSp, onOpenFilePath) {
+        List(colCount) { c ->
+            parseInlineMarkdown(
+                headers.getOrElse(c) { "" },
+                palette.primaryBlue,
+                palette.primaryBlueSoft,
+                palette.textPrimary,
+                palette.textTertiary,
+                inlineCodeSp,
+                onOpenFilePath
+            )
+        }
+    }
+    val rowsAnnotated = remember(rows, colCount, palette, inlineCodeSp, onOpenFilePath) {
+        rows.map { rowCells ->
+            List(colCount) { c ->
+                parseInlineMarkdown(
+                    rowCells.getOrElse(c) { "" },
+                    palette.primaryBlue,
+                    palette.primaryBlueSoft,
+                    palette.textPrimary,
+                    palette.textTertiary,
+                    inlineCodeSp,
+                    onOpenFilePath
+                )
+            }
+        }
+    }
+
+    val totalRows = 1 + rowsAnnotated.size
+    val dividerCount = rowsAnnotated.size
+    val cellsOffset = totalRows + dividerCount
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(palette.surfaceWhite)
+            .border(1.dp, palette.borderHairline, RoundedCornerShape(12.dp))
+    ) {
+        Layout(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            content = {
+                // 1. Row backgrounds (header + data rows)
+                Box(Modifier.background(palette.surfaceMuted.copy(alpha = 0.8f)))
+                rowsAnnotated.indices.forEach { rIdx ->
+                    Box(
+                        Modifier.background(
+                            if (rIdx % 2 == 1) palette.tableRowAltBg else palette.surfaceWhite
+                        )
+                    )
+                }
+
+                // 2. Horizontal dividers (below header + between data rows)
+                for (d in 0 until dividerCount) {
+                    val color = if (d == 0) {
+                        palette.borderHairline
+                    } else {
+                        palette.borderHairline.copy(alpha = 0.55f)
+                    }
+                    Box(Modifier.background(color))
+                }
+
+                // 3. Cells in row-major order (header first, then each data row)
+                for (c in 0 until colCount) {
+                    Text(
+                        text = headerAnnotated[c],
+                        fontSize = (12f * fontScale).sp,
+                        lineHeight = (17f * fontScale).sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary
+                    )
+                }
+                rowsAnnotated.forEach { rowCells ->
+                    for (c in 0 until colCount) {
+                        Text(
+                            text = rowCells[c],
+                            fontSize = (12f * fontScale).sp,
+                            lineHeight = (17f * fontScale).sp,
+                            color = palette.textSecondary
+                        )
+                    }
+                }
+            }
+        ) { measurables, constraints ->
+            val expectedCount = cellsOffset + totalRows * colCount
+            if (measurables.size < expectedCount) {
+                layout(0, 0) {}
+            } else {
+                val scaleFactor = fontScale.coerceIn(0.85f, 1.5f)
+                val minColWidthPx = (64f * scaleFactor).dp.roundToPx()
+                val maxColWidthPx = (196f * scaleFactor).dp.roundToPx()
+                val horizontalPadPx = 10.dp.roundToPx()
+                val colGapPx = 14.dp.roundToPx()
+                val headerVertPadPx = 7.dp.roundToPx()
+                val rowVertPadPx = 6.dp.roundToPx()
+                val dividerHeightPx = 1.dp.roundToPx().coerceAtLeast(1)
+
+                // Compute a single shared width per column across header and all data rows
+                val colWidths = IntArray(colCount) { c ->
+                    var maxW = minColWidthPx
+                    for (r in 0 until totalRows) {
+                        val intrinsicW = measurables[cellsOffset + r * colCount + c]
+                            .maxIntrinsicWidth(Constraints.Infinity)
+                        if (intrinsicW > maxW) maxW = intrinsicW
+                    }
+                    maxW.coerceIn(minColWidthPx, maxColWidthPx)
+                }
+
+                val fixedChromeWidth = horizontalPadPx * 2 + colGapPx * (colCount - 1)
+                val naturalColsSum = colWidths.sum()
+                val naturalTableWidth = fixedChromeWidth + naturalColsSum
+                val tableWidth = maxOf(naturalTableWidth, constraints.minWidth)
+
+                // If table is narrower than the container, distribute extra width proportionally
+                val extraWidth = tableWidth - naturalTableWidth
+                if (extraWidth > 0 && naturalColsSum > 0) {
+                    var distributed = 0
+                    for (c in 0 until colCount) {
+                        val add = if (c == colCount - 1) {
+                            extraWidth - distributed
+                        } else {
+                            ((extraWidth.toLong() * colWidths[c]) / naturalColsSum).toInt()
+                        }
+                        colWidths[c] += add
+                        distributed += add
+                    }
+                }
+
+                // Measure each cell once using its column's unified fixed width
+                val cellPlaceables = Array(totalRows) { r ->
+                    Array(colCount) { c ->
+                        measurables[cellsOffset + r * colCount + c].measure(
+                            Constraints(
+                                minWidth = colWidths[c],
+                                maxWidth = colWidths[c],
+                                minHeight = 0,
+                                maxHeight = Constraints.Infinity
+                            )
+                        )
+                    }
+                }
+
+                val rowHeights = IntArray(totalRows) { r ->
+                    val vertPad = if (r == 0) headerVertPadPx else rowVertPadPx
+                    val maxCellH = cellPlaceables[r].maxOfOrNull { it.height } ?: 0
+                    maxCellH + vertPad * 2
+                }
+
+                val bgPlaceables = Array(totalRows) { r ->
+                    measurables[r].measure(Constraints.fixed(tableWidth, rowHeights[r]))
+                }
+                val dividerPlaceables = Array(dividerCount) { d ->
+                    measurables[totalRows + d].measure(Constraints.fixed(tableWidth, dividerHeightPx))
+                }
+
+                val totalHeight = rowHeights.sum() + dividerCount * dividerHeightPx
+                layout(
+                    width = constraints.constrainWidth(tableWidth),
+                    height = constraints.constrainHeight(totalHeight)
+                ) {
+                    var y = 0
+                    for (r in 0 until totalRows) {
+                        bgPlaceables[r].placeRelative(x = 0, y = y)
+
+                        val vertPad = if (r == 0) headerVertPadPx else rowVertPadPx
+                        var x = horizontalPadPx
+                        for (c in 0 until colCount) {
+                            val cell = cellPlaceables[r][c]
+                            val cellY = if (r == 0) {
+                                y + (rowHeights[r] - cell.height) / 2
+                            } else {
+                                y + vertPad
+                            }
+                            cell.placeRelative(x = x, y = cellY)
+                            x += colWidths[c] + colGapPx
+                        }
+
+                        y += rowHeights[r]
+                        if (r < dividerCount) {
+                            dividerPlaceables[r].placeRelative(x = 0, y = y)
+                            y += dividerHeightPx
+                        }
+                    }
                 }
             }
         }

@@ -50,7 +50,13 @@ sealed class StreamEvent {
     data class AgyEvent(val json: JSONObject, override val seq: Int = 0) : StreamEvent()
     data class StderrLine(val text: String, override val seq: Int = 0) : StreamEvent()
     data class RawLine(val text: String, override val seq: Int = 0) : StreamEvent()
-    data class Done(val exitCode: Int, val conversationId: String, val stderrSummary: String, override val seq: Int = 0) : StreamEvent()
+    data class Done(
+        val exitCode: Int,
+        val conversationId: String,
+        val stderrSummary: String,
+        val title: String = "",
+        override val seq: Int = 0
+    ) : StreamEvent()
     data class Error(val message: String, override val seq: Int = 0) : StreamEvent()
     data class Disconnected(val message: String, val canResume: Boolean = true, override val seq: Int = 0) : StreamEvent()
 }
@@ -1179,6 +1185,7 @@ class GatewayClient {
                         exitCode = json.optInt("exit_code", 0),
                         conversationId = json.optString("conversation_id"),
                         stderrSummary = json.optString("stderr_summary"),
+                        title = json.optString("title"),
                         seq = seq
                     )
                 )

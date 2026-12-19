@@ -57,6 +57,23 @@ MODELS_CACHE: dict[str, Any] = {"ts": 0.0, "models": None, "raw": ""}
 USAGE_CACHE_LOCK = threading.Lock()
 
 
+def is_proot_or_termux() -> bool:
+    """Detect Android Termux / proot-distro where Linux user namespaces are unavailable."""
+    if sys.platform != "linux":
+        return False
+    if "proot" in os.environ.get("container", "").lower():
+        return True
+    if os.environ.get("PROOT_L2S_DIR") or os.environ.get("PROOT_TMP_DIR"):
+        return True
+    if os.environ.get("TERMUX_VERSION") or "com.termux" in os.environ.get("PREFIX", ""):
+        return True
+    if "proot" in platform.release().lower():
+        return True
+    if Path("/data/data/com.termux").exists():
+        return True
+    return False
+
+
 class GatewayConfig:
     def __init__(
         self,
@@ -66,6 +83,7 @@ class GatewayConfig:
         workspace_root: str = "",
         agy_bin: str = "agy",
         default_mode: str = "auto",
+        default_skip_permissions: bool = False,
         data_dir: str = "",
         tls_enabled: bool = False,
         tls_cert: str = "",
@@ -77,6 +95,7 @@ class GatewayConfig:
         self.workspace_root = Path(workspace_root).expanduser().resolve()
         self.agy_bin = agy_bin
         self.default_mode = default_mode
+        self.default_skip_permissions = default_skip_permissions
         self.tls_enabled = tls_enabled
         self.tls_cert = str(Path(tls_cert).expanduser().resolve()) if tls_cert else ""
         self.tls_key = str(Path(tls_key).expanduser().resolve()) if tls_key else ""
@@ -243,6 +262,160 @@ def load_history() -> list[dict[str, Any]]:
             return []
 
 
+AUTO_TITLE_PROMPT_SUFFIX = (
+    "\n\n[系统自动命名指令，请勿在正文中提及] "
+    "请在回答正文的最末尾另起一行输出 <!--TITLE:6到16字的简短中文标题--> "
+    "（准确概括本轮问答主题，不要加引号、反引号或多余标点），用于自动生成对话标题。"
+)
+
+_AUTO_TITLE_TAG_RE = re.compile(
+    r"[ \t]*\r?\n?[ \t]*(?:`<!--\s*TITLE\s*:\s*([^>\r\n]{1,80}?)\s*-->`|(?<!`)<!--\s*TITLE\s*:\s*([^>\r\n]{1,80}?)\s*-->)[ \t]*"
+)
+_AUTO_TITLE_LOOSE_TAG_RE = re.compile(
+    r"[ \t]*\r?\n?[ \t]*`?<!--\s*TITLE\s*:\s*([^>\r\n]{1,80}?)\s*-->`?[ \t]*"
+)
+_AUTO_TITLE_INSTR_RE = re.compile(
+    r"\s*\[系统自动命名指令，请勿在正文中提及\][^\n]*"
+)
+PLAN_MODE_PROMPT_PREFIX = (
+    "[系统 Plan 只读规划模式，请勿在正文中提及此提示] "
+    "当前处于只读规划模式：请仅做分析、代码调研、方案对比与实施步骤规划；"
+    "严格禁止创建、修改或删除任何项目文件，禁止执行会改动磁盘或仓库状态的写操作/Git提交推送命令。"
+    "你可以自由读取文件并运行只读查询命令来了解项目现状。\n\n"
+)
+_PLAN_MODE_INSTR_RE = re.compile(
+    r"^\s*\[系统 Plan 只读规划模式，请勿在正文中提及此提示\][^\n]*\r?\n*"
+)
+_DEFAULT_BRANCH_TITLE_RE = re.compile(r"^分支\s*·\s*\d{1,2}:\d{2}$")
+_VOICE_PROMPT_PREFIX = "用户通过手机录制并上传了以下语音附件"
+_ATTACH_PROMPT_PREFIX = "用户通过手机上传了以下附件"
+
+
+def is_default_branch_placeholder(title: str) -> bool:
+    t = (title or "").strip()
+    return (not t) or bool(_DEFAULT_BRANCH_TITLE_RE.match(t))
+
+
+def sanitize_auto_title(raw: str) -> str:
+    t = (raw or "").strip()
+    t = re.sub(r"^(?:对话标题|分支标题|标题)\s*[：:]\s*", "", t)
+    t = t.strip(" \t\r\n`'\"「」『』《》【】[]()")
+    t = re.sub(r"\s+", " ", t).strip()
+    t = t.rstrip("。！!?.？：:；;，,")
+    if not t or t in ("分支", "新对话", "对话", "分支对话", "6到16字的简短中文标题"):
+        return ""
+    if "系统自动命名指令" in t or "<!--" in t:
+        return ""
+    return t[:28]
+
+
+def extract_and_strip_auto_title(text: str) -> tuple[str, str]:
+    if not text:
+        return "", ""
+    extracted = ""
+    for m in _AUTO_TITLE_LOOSE_TAG_RE.finditer(text):
+        cand = sanitize_auto_title(m.group(1))
+        if cand:
+            extracted = cand
+    cleaned = _AUTO_TITLE_LOOSE_TAG_RE.sub("", text).rstrip()
+    return cleaned, extracted
+
+
+def _clean_prompt_for_preview(
+    prompt: str,
+    raw_prompt: str = "",
+    has_audio: bool = False,
+    has_attachments: bool = False,
+) -> str:
+    if raw_prompt.strip():
+        return raw_prompt.strip().replace("\n", " ")[:80]
+    p = (prompt or "").strip()
+    if has_audio or p.startswith(_VOICE_PROMPT_PREFIX):
+        return "🎤 语音消息"
+    if has_attachments or p.startswith(_ATTACH_PROMPT_PREFIX):
+        return "📎 附件消息"
+    return p.replace("\n", " ")[:80]
+
+
+def fallback_derive_title(raw_prompt: str, response: str, default: str = "") -> str:
+    """Derive a concise title from the AI reply (preferred for voice/long prompts) or user prompt."""
+    resp = (response or "").strip()
+    if resp:
+        for line in resp.splitlines():
+            s = line.strip()
+            if not s or s.startswith("```") or s.startswith("---"):
+                continue
+            s = re.sub(r"^#{1,6}\s*", "", s)
+            s = re.sub(r"^[-*•>\d.)\s]+", "", s)
+            s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+            s = re.sub(r"[`*_~]", "", s).strip()
+            if len(s) < 3:
+                continue
+            first_clause = re.split(r"[。！？!?；;\n]", s, maxsplit=1)[0].strip()
+            cand = sanitize_auto_title(first_clause[:22])
+            if cand and len(cand) >= 3:
+                return cand
+    rp = (raw_prompt or "").strip()
+    if rp and not rp.startswith(_VOICE_PROMPT_PREFIX) and not rp.startswith(_ATTACH_PROMPT_PREFIX):
+        first_line = rp.splitlines()[0].strip()
+        cand = sanitize_auto_title(first_line[:22])
+        if cand:
+            return cand
+    return default
+
+
+class _TitleTagStreamFilter:
+    """Streaming filter that strips hidden <!--TITLE:...--> tags without flickering partial tags."""
+
+    _PARTIAL_TAIL_RE = re.compile(
+        r"[ \t]*(?:`<!--(?:\s*(?:T(?:I(?:T(?:L(?:E(?:\s*:[^>\r\n]{0,80}(?:-->)?)?)?)?)?)?)?)?"
+        r"|<!--(?:\s*(?:T(?:I(?:T(?:L(?:E(?:\s*:[^>\r\n]{0,80})?)?)?)?)?)?)?)$"
+    )
+    _TINY_PREFIX_RE = re.compile(r"[ \t]*(?:`?<(?:!-?)?|`)$")
+
+    def __init__(self) -> None:
+        self.pending = ""
+        self.extracted_title = ""
+
+    def _capture_matches(self, text: str, pattern: re.Pattern[str]) -> str:
+        for m in pattern.finditer(text):
+            raw = next((g for g in m.groups() if g), "")
+            cand = sanitize_auto_title(raw)
+            if cand:
+                self.extracted_title = cand
+        return pattern.sub("", text)
+
+    def feed(self, delta: str) -> str:
+        if not delta:
+            return ""
+        buf = self.pending + delta
+        self.pending = ""
+        buf = self._capture_matches(buf, _AUTO_TITLE_TAG_RE)
+
+        hold_idx: int | None = None
+        m = self._PARTIAL_TAIL_RE.search(buf)
+        if m:
+            hold_idx = m.start()
+        else:
+            m2 = self._TINY_PREFIX_RE.search(buf)
+            if m2:
+                hold_idx = m2.start()
+
+        if hold_idx is not None:
+            self.pending = buf[hold_idx:]
+            return buf[:hold_idx]
+        return buf
+
+    def flush(self) -> str:
+        if not self.pending:
+            return ""
+        buf = self.pending
+        self.pending = ""
+        buf = self._capture_matches(buf, _AUTO_TITLE_LOOSE_TAG_RE)
+        buf = re.sub(r"[ \t]*\r?\n?[ \t]*`?<!--\s*TITLE\s*:[^>\r\n]*$", "", buf)
+        return buf
+
+
 def upsert_conversation(
     conversation_id: str,
     project: str,
@@ -250,6 +423,7 @@ def upsert_conversation(
     last_response: str = "",
     model: str = "",
     status: str = "SUCCESS",
+    title: str = "",
 ) -> None:
     if not conversation_id:
         return
@@ -272,10 +446,14 @@ def upsert_conversation(
 
         snippet = (last_prompt or "").strip().replace("\n", " ")[:80]
         reply_snippet = (last_response or "").strip().replace("\n", " ")[:120]
+        clean_title = sanitize_auto_title(title)
 
         if found:
             found["project"] = project
             found["last_prompt"] = snippet or found.get("last_prompt", "")
+            if clean_title and (found.get("auto_title") or not found.get("title")):
+                found["title"] = clean_title
+                found["auto_title"] = False
             if reply_snippet:
                 found["last_response"] = reply_snippet
             if model:
@@ -288,7 +466,8 @@ def upsert_conversation(
                 {
                     "conversation_id": conversation_id,
                     "project": project,
-                    "title": snippet or f"{project} 会话",
+                    "title": clean_title or snippet or f"{project} 会话",
+                    "auto_title": False,
                     "last_prompt": snippet,
                     "last_response": reply_snippet,
                     "model": model,
@@ -1035,6 +1214,8 @@ def _clean_user_transcript_text(raw: str) -> str:
             text = re.sub(r"<talker_agent_context>.*?</talker_agent_context>", "", text, flags=re.DOTALL)
     text = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", text, flags=re.DOTALL)
     text = re.sub(r"<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>", "", text, flags=re.DOTALL)
+    text = _PLAN_MODE_INSTR_RE.sub("", text)
+    text = _AUTO_TITLE_INSTR_RE.sub("", text)
     return text.strip()
 
 
@@ -1056,16 +1237,34 @@ def load_conversation_messages(conversation_id: str, max_messages: int = 80) -> 
             transcript_path = path
             break
 
+    def _ensure_unique_ids(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        seen: set[str] = set()
+        out: list[dict[str, Any]] = []
+        for idx, item in enumerate(items):
+            copy_item = dict(item)
+            raw_id = str(copy_item.get("id") or f"m-{idx}")
+            uid = raw_id
+            if uid in seen:
+                suffix = 1
+                while f"{raw_id}-{suffix}" in seen:
+                    suffix += 1
+                uid = f"{raw_id}-{suffix}"
+            seen.add(uid)
+            copy_item["id"] = uid
+            out.append(copy_item)
+        return out
+
     if transcript_path is None:
         branch_msgs = load_branch_context_messages(conversation_id)
         if branch_msgs:
-            return "branch", branch_msgs[-max_messages:]
+            return "branch", _ensure_unique_ids(branch_msgs[-max_messages:])
         return found_source, []
 
     messages: list[dict[str, Any]] = []
     pending_tools: list[dict[str, Any]] = []
     pending_ts = 0
     pending_step_id = "0"
+    last_user_step: Any = None
     ignored_tools = {"update_focus", "update_steps"}
 
     def _clean_tool_summary(tname: str, args: Any) -> str:
@@ -1118,19 +1317,39 @@ def load_conversation_messages(conversation_id: str, max_messages: int = 80) -> 
                 if rtype == "USER_INPUT":
                     content = _clean_user_transcript_text(str(rec.get("content") or ""))
                     if content:
-                        _flush_pending_tools()
-                        messages.append(
-                            {
-                                "id": f"u-{rec.get('step_index', len(messages))}",
+                        step_idx = rec.get("step_index")
+                        if (
+                            messages
+                            and messages[-1].get("is_user")
+                            and not pending_tools
+                            and step_idx is not None
+                            and step_idx == last_user_step
+                        ):
+                            # Edited/re-sent prompt sharing the same step_index: replace earlier draft in-place
+                            messages[-1] = {
+                                "id": f"u-{step_idx}-{len(messages) - 1}",
                                 "is_user": True,
                                 "text": content[:6000],
                                 "tools": [],
                                 "meta": "",
                                 "timestamp": ts_ms,
                             }
-                        )
+                        else:
+                            _flush_pending_tools()
+                            step_token = step_idx if step_idx is not None else len(messages)
+                            messages.append(
+                                {
+                                    "id": f"u-{step_token}-{len(messages)}",
+                                    "is_user": True,
+                                    "text": content[:6000],
+                                    "tools": [],
+                                    "meta": "",
+                                    "timestamp": ts_ms,
+                                }
+                            )
+                            last_user_step = step_idx
                 elif rtype in ("PLANNER_RESPONSE", "AGENT_RESPONSE"):
-                    content = str(rec.get("content") or "").strip()
+                    content, _ = extract_and_strip_auto_title(str(rec.get("content") or "").strip())
                     tool_calls = rec.get("tool_calls") or []
                     traces = []
                     for idx, tc in enumerate(tool_calls[:16]):
@@ -1150,12 +1369,13 @@ def load_conversation_messages(conversation_id: str, max_messages: int = 80) -> 
                                 }
                             )
                     if content:
+                        last_user_step = None
                         combined_tools = pending_tools + traces
                         pending_tools = []
                         model_str = str(rec.get("model") or "")
                         messages.append(
                             {
-                                "id": f"a-{rec.get('step_index', len(messages))}",
+                                "id": f"a-{rec.get('step_index', len(messages))}-{len(messages)}",
                                 "is_user": False,
                                 "text": content[:8000],
                                 "tools": combined_tools,
@@ -1164,6 +1384,7 @@ def load_conversation_messages(conversation_id: str, max_messages: int = 80) -> 
                             }
                         )
                     elif traces:
+                        last_user_step = None
                         if not pending_tools:
                             pending_ts = ts_ms
                             pending_step_id = str(rec.get("step_index", len(messages)))
@@ -1172,7 +1393,7 @@ def load_conversation_messages(conversation_id: str, max_messages: int = 80) -> 
     except Exception:
         pass
 
-    return found_source, messages[-max_messages:]
+    return found_source, _ensure_unique_ids(messages[-max_messages:])
 
 
 def search_conversations(query: str, limit: int = 25) -> list[dict[str, Any]]:
@@ -1818,6 +2039,12 @@ def resolve_project_file_smart(pdir: Path, rel: str) -> tuple[Path | None, str]:
     return None, ""
 
 
+DEPLOY_FILES = {
+    "/deploy/termux.sh": "deploy-termux.sh",
+    "/deploy/server.py": "server.py",
+}
+
+
 class GatewayHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1833,6 +2060,31 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_deploy_file(self, path: str) -> None:
+        """免鉴权下发部署脚本与网关源码（只放行白名单文件，不含 config/token）。"""
+        src = Path(__file__).resolve().parent / DEPLOY_FILES[path]
+        if not src.is_file():
+            self._send_json({"error": f"服务器上缺少 {src.name}"}, status=HTTPStatus.NOT_FOUND)
+            return
+        text = src.read_text(encoding="utf-8").replace("\r\n", "\n")
+        if path.endswith(".sh"):
+            # 把本网关地址写进脚本，让脚本后续从这里拉 server.py，而不是 GitHub
+            proto = (self.headers.get("X-Forwarded-Proto") or "http").split(",")[0].strip()
+            host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or ""
+            if re.fullmatch(r"[A-Za-z0-9.\-\[\]:]+", host) and proto in ("http", "https"):
+                text = text.replace(
+                    'AGY_POCKET_BASE="${AGY_POCKET_BASE:-}"',
+                    f'AGY_POCKET_BASE="${{AGY_POCKET_BASE:-{proto}://{host}}}"',
+                    1,
+                )
+        body = text.encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
@@ -1884,6 +2136,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     "agy_installed": agy_path is not None,
                 }
             )
+            return
+
+        if path in DEPLOY_FILES:
+            self._send_deploy_file(path)
             return
 
         if not self._check_auth(qs):
@@ -2425,6 +2681,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 "parent_conversation_id": parent_id,
                 "project": project,
                 "title": branch_title,
+                "auto_title": not bool(title),
                 "last_prompt": f"分支自 {parent_id[:8]}",
                 "last_response": "",
                 "model": "",
@@ -2829,14 +3086,22 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     pass
 
     def _handle_chat_stream(self, body: dict[str, Any]) -> None:
-        prompt = (body.get("prompt") or "").strip()
+        raw_user_prompt = (body.get("prompt") or "").strip()
+        prompt = raw_user_prompt
         project_name = (body.get("project") or "").strip()
         conversation_id = (body.get("conversation_id") or "").strip()
         conversation_source = (body.get("conversation_source") or "").strip()
         model = (body.get("model") or "").strip()
         mode = (body.get("mode") or CONFIG.default_mode or "").strip()
-        skip_permissions = bool(body.get("skip_permissions", False))
+        raw_skip_permissions = body.get("skip_permissions")
+        skip_permissions = (
+            CONFIG.default_skip_permissions
+            if raw_skip_permissions is None
+            else bool(raw_skip_permissions)
+        )
         attachments = body.get("attachments") or []
+        has_audio_att = False
+        has_any_att = False
 
         if not prompt and not attachments:
             self._send_json({"error": "prompt 不能为空"}, status=400)
@@ -2846,9 +3111,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
             att_list = [str(p).strip() for p in attachments[:5] if str(p).strip()]
             att_lines = "\n".join(f"- {p}" for p in att_list)
             if att_lines:
+                has_any_att = True
                 audio_exts = (".m4a", ".mp3", ".wav", ".ogg", ".aac", ".opus", ".flac", ".webm")
-                has_audio = any(p.lower().endswith(audio_exts) for p in att_list)
-                if has_audio:
+                has_audio_att = any(p.lower().endswith(audio_exts) for p in att_list)
+                if has_audio_att:
                     base_q = prompt or "请直接收听这段语音，并严格按我在语音里说的要求回答或执行。"
                     prompt = f"用户通过手机录制并上传了以下语音附件，请先直接读取/收听音频文件内容再响应：\n{att_lines}\n\n补充文字说明：\n{base_q}"
                 else:
@@ -2861,7 +3127,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
         cli_conv_id = conversation_id
         parent_for_branch = ""
         branch_record = next((b for b in load_branches_index() if b.get("conversation_id") == conversation_id), None)
+        need_auto_title = False
         if branch_record:
+            need_auto_title = bool(branch_record.get("auto_title")) or (
+                "auto_title" not in branch_record
+                and is_default_branch_placeholder(str(branch_record.get("title") or ""))
+            )
             parent_for_branch = str(branch_record.get("parent_conversation_id") or "")
             mapped_cli = str(branch_record.get("cli_conversation_id") or "")
             if mapped_cli and (Path.home() / ".gemini" / "antigravity-cli" / "conversations" / f"{mapped_cli}.db").exists():
@@ -2900,6 +3171,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         f"{excerpt}\n\n"
                         f"我的新消息：\n{prompt}"
                     )
+        else:
+            # Brand-new mobile conversation: auto-generate a concise title after the first reply
+            need_auto_title = True
+
+        if mode == "plan":
+            effective_prompt = f"{PLAN_MODE_PROMPT_PREFIX}{effective_prompt}"
+        if need_auto_title:
+            effective_prompt = f"{effective_prompt}{AUTO_TITLE_PROMPT_SUFFIX}"
 
         if project_name:
             try:
@@ -2923,7 +3202,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
             cmd.extend(["--model", model])
         if skip_permissions:
             cmd.append("--dangerously-skip-permissions")
-        elif mode in ("auto", "accept-edits", "plan"):
+        elif mode == "plan":
+            # In headless (-p) mode, agy --mode plan falls back to request-review and auto-denies
+            # read-only shell commands (ls/find/grep/git). Run under sandboxed --mode auto with
+            # PLAN_MODE_PROMPT_PREFIX so codebase inspection works smoothly without headless aborts.
+            cmd.extend(["--mode", "auto"])
+        elif mode in ("auto", "accept-edits"):
             cmd.extend(["--mode", mode])
 
         run_id = secrets.token_hex(8)
@@ -2956,6 +3240,28 @@ class GatewayHandler(BaseHTTPRequestHandler):
             captured_status = "SUCCESS"
             captured_tools: list[str] = []
             stderr_lines: list[str] = []
+            title_filter = _TitleTagStreamFilter() if need_auto_title else None
+            extracted_title = ""
+
+            def _flush_title_filter() -> None:
+                nonlocal extracted_title
+                if not title_filter:
+                    return
+                flushed = title_filter.flush()
+                if title_filter.extracted_title:
+                    extracted_title = title_filter.extracted_title
+                if flushed:
+                    append_chat_run_event(
+                        run_rec,
+                        "agy",
+                        {
+                            "event": "step_update",
+                            "step_update": {
+                                "step_type": "agent_response",
+                                "text_delta": flushed,
+                            },
+                        },
+                    )
 
             try:
                 proc = subprocess.Popen(
@@ -2999,6 +3305,17 @@ class GatewayHandler(BaseHTTPRequestHandler):
                             su = ev.get("step_update") or {}
                             if su.get("conversation_id"):
                                 captured_conv_id = su["conversation_id"]
+                            if su.get("step_type") == "agent_response" and title_filter is not None:
+                                raw_delta = su.get("text_delta") or ""
+                                if raw_delta:
+                                    safe_delta = title_filter.feed(raw_delta)
+                                    if title_filter.extracted_title:
+                                        extracted_title = title_filter.extracted_title
+                                    su["text_delta"] = safe_delta
+                                    if not safe_delta:
+                                        continue
+                            else:
+                                _flush_title_filter()
                             if su.get("step_type") == "tool" and su.get("state") == "DONE":
                                 tname = su.get("tool_name") or "tool"
                                 tinfo = su.get("tool_info") or {}
@@ -3006,51 +3323,69 @@ class GatewayHandler(BaseHTTPRequestHandler):
                                 detail = tparams.get("Path") or tparams.get("CommandLine") or ""
                                 captured_tools.append(f"{tname}: {str(detail)[:70]}" if detail else str(tname))
                         elif ev_type == "result":
+                            _flush_title_filter()
                             res_obj = ev.get("result") or {}
                             if res_obj.get("conversation_id"):
                                 captured_conv_id = res_obj["conversation_id"]
-                            captured_response = res_obj.get("response") or ""
+                            raw_resp = res_obj.get("response") or ""
+                            if need_auto_title or "<!--" in raw_resp:
+                                clean_resp, res_title = extract_and_strip_auto_title(raw_resp)
+                                if res_title:
+                                    extracted_title = res_title
+                                res_obj["response"] = clean_resp
+                                captured_response = clean_resp
+                            else:
+                                captured_response = raw_resp
                             captured_status = res_obj.get("status") or "SUCCESS"
 
                         append_chat_run_event(run_rec, "agy", ev)
                     except json.JSONDecodeError:
                         append_chat_run_event(run_rec, "raw", {"text": line})
 
+                _flush_title_filter()
                 t_err.join(timeout=2)
                 exit_code = proc.wait()
+
+                preview_prompt = _clean_prompt_for_preview(prompt, raw_user_prompt, has_audio_att, has_any_att)
+                resolved_title = ""
+                if need_auto_title and exit_code == 0 and (extracted_title or captured_response):
+                    resolved_title = extracted_title or fallback_derive_title(raw_user_prompt, captured_response)
 
                 if branch_record:
                     now_ms = int(time.time() * 1000)
                     existing_bmsgs = load_branch_context_messages(conversation_id)
-                    existing_bmsgs.append({"id": f"bu-{now_ms}", "is_user": True, "text": prompt, "tools": [], "meta": "", "timestamp": now_ms})
+                    existing_bmsgs.append({"id": f"bu-{now_ms}", "is_user": True, "text": preview_prompt if has_any_att and not raw_user_prompt else prompt, "tools": [], "meta": "", "timestamp": now_ms})
                     if captured_response:
                         existing_bmsgs.append({"id": f"ba-{now_ms}", "is_user": False, "text": captured_response, "tools": [], "meta": model, "timestamp": now_ms})
                     save_branch_context_messages(conversation_id, parent_for_branch, existing_bmsgs)
-                    upsert_branch_record(
-                        {
-                            "conversation_id": conversation_id,
-                            "cli_conversation_id": captured_conv_id or branch_record.get("cli_conversation_id", ""),
-                            "last_prompt": prompt[:80],
-                            "last_response": captured_response[:120],
-                            "updated_at": now_ms,
-                            "turns": int(branch_record.get("turns", 1)) + 1,
-                        }
-                    )
+                    branch_update: dict[str, Any] = {
+                        "conversation_id": conversation_id,
+                        "cli_conversation_id": captured_conv_id or branch_record.get("cli_conversation_id", ""),
+                        "last_prompt": preview_prompt[:80],
+                        "last_response": captured_response[:120],
+                        "updated_at": now_ms,
+                        "turns": int(branch_record.get("turns", 1)) + 1,
+                    }
+                    if resolved_title:
+                        branch_update["title"] = resolved_title
+                        branch_update["auto_title"] = False
+                    upsert_branch_record(branch_update)
                     captured_conv_id = conversation_id
                 elif captured_conv_id:
                     upsert_conversation(
                         conversation_id=captured_conv_id,
                         project=project_name or "(workspace)",
-                        last_prompt=prompt,
+                        last_prompt=preview_prompt,
                         last_response=captured_response,
                         model=model,
                         status=captured_status if exit_code == 0 else "ERROR",
+                        title=resolved_title,
                     )
                 if captured_conv_id and platform.system() != "Windows":
                     append_cloud_handoff_markdown(
                         project=project_name or "(workspace)",
                         conversation_id=captured_conv_id,
-                        prompt=prompt,
+                        prompt=preview_prompt,
                         response=captured_response,
                         tools_used=captured_tools,
                         model=model,
@@ -3063,6 +3398,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         "run_id": run_id,
                         "exit_code": exit_code,
                         "conversation_id": captured_conv_id,
+                        "title": resolved_title,
                         "stderr_summary": "\n".join(stderr_lines[-5:]),
                     },
                 )
@@ -3113,6 +3449,15 @@ def load_config(config_path: str | None, args: argparse.Namespace) -> GatewayCon
     )
     agy_bin = args.agy_bin or os.environ.get("AGY_BIN") or file_cfg.get("agy_bin", "agy")
     default_mode = args.mode or os.environ.get("AGY_DEFAULT_MODE") or file_cfg.get("default_mode", "auto")
+    env_skip_perm = os.environ.get("AGY_SKIP_PERMISSIONS")
+    if getattr(args, "skip_permissions", False):
+        default_skip_permissions = True
+    elif env_skip_perm is not None and env_skip_perm.strip() != "":
+        default_skip_permissions = env_skip_perm.strip().lower() in ("1", "true", "yes", "on")
+    elif "skip_permissions" in file_cfg:
+        default_skip_permissions = bool(file_cfg.get("skip_permissions"))
+    else:
+        default_skip_permissions = is_proot_or_termux()
     data_dir = os.environ.get("AGY_DATA_DIR") or file_cfg.get("data_dir", "")
     tls_enabled = bool(args.tls or file_cfg.get("tls_enabled", False))
     tls_cert = args.tls_cert or os.environ.get("AGY_TLS_CERT") or file_cfg.get("tls_cert", "")
@@ -3129,6 +3474,7 @@ def load_config(config_path: str | None, args: argparse.Namespace) -> GatewayCon
         workspace_root=workspace,
         agy_bin=agy_bin,
         default_mode=default_mode,
+        default_skip_permissions=default_skip_permissions,
         data_dir=data_dir,
         tls_enabled=tls_enabled,
         tls_cert=tls_cert,
@@ -3155,6 +3501,11 @@ def main() -> None:
     parser.add_argument("--workspace", help="项目工作区根目录", default="")
     parser.add_argument("--agy-bin", help="agy CLI 路径", default="")
     parser.add_argument("--mode", help="agy 默认模式 (auto/accept-edits/plan)", default="")
+    parser.add_argument(
+        "--skip-permissions",
+        action="store_true",
+        help="默认向 agy 传递 --dangerously-skip-permissions（proot/Termux 环境会自动开启）",
+    )
     parser.add_argument("--tls", action="store_true", help="启用 HTTPS / TLS 加密传输")
     parser.add_argument("--tls-cert", help="TLS 证书 PEM 路径", default="")
     parser.add_argument("--tls-key", help="TLS 私钥 PEM 路径", default="")
@@ -3195,6 +3546,9 @@ def main() -> None:
     print(f" Workspace : {CONFIG.workspace_root}")
     print(f" agy CLI   : {agy_path or 'NOT FOUND (请先安装 agy)'}")
     print(f" Mode      : {CONFIG.default_mode}")
+    if CONFIG.default_skip_permissions:
+        reason = " (auto: proot/Termux)" if is_proot_or_termux() else ""
+        print(f" Skip Perm : True{reason}")
     print("=" * 60)
 
     def handle_sig(signum: int, _frame: Any) -> None:

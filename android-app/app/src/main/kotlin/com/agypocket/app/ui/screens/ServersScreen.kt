@@ -3,6 +3,12 @@ package com.agypocket.app.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -60,6 +66,7 @@ import com.agypocket.app.model.ServerInfo
 import com.agypocket.app.model.ServerProfile
 import com.agypocket.app.ui.AppUiState
 import com.agypocket.app.ui.theme.AppIcons
+import com.agypocket.app.ui.theme.BorderHairline
 import com.agypocket.app.ui.theme.ErrorRed
 import com.agypocket.app.ui.theme.LiquidGlassSurface
 import com.agypocket.app.ui.theme.PrimaryBlue
@@ -92,6 +99,7 @@ fun ServersScreen(
     var editingProfile by remember { mutableStateOf<ServerProfile?>(null) }
     var isCreatingNew by remember { mutableStateOf(false) }
     var pendingDeleteServer by remember { mutableStateOf<ServerProfile?>(null) }
+    var termuxPanelExpanded by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         if (BuildConfig.ENABLE_LOCAL_TERMUX) {
@@ -99,194 +107,98 @@ fun ServersScreen(
         }
     }
 
-    Column(
+    LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .statusBarsPadding()
-            .navigationBarsPadding()
+            .navigationBarsPadding(),
+        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Floating Liquid Glass Header
-        LiquidGlassSurface(
-            shape = RoundedCornerShape(22.dp),
-            alphaMultiplier = 1.05f,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp)
-        ) {
+        // Scrollable Airy Header (moves smoothly with list instead of staying pinned and blocking content)
+        item(key = "servers_header") {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                    .padding(horizontal = 2.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                IconButton(onClick = onNavigateBack) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回对话", tint = TextPrimary)
-                }
-                Column(modifier = Modifier.weight(1f).padding(start = 2.dp)) {
-                    Text("节点与服务器", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
-                    Text("自由添加、固定置顶与管理你的 Antigravity 网关节点", fontSize = 11.sp, color = TextSecondary)
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = {
-                        isCreatingNew = true
-                        editingProfile = ServerProfile(name = "", baseUrl = "https://", token = "")
-                    }) {
-                        Icon(AppIcons.Plus, contentDescription = "添加服务器", tint = PrimaryBlue, modifier = Modifier.size(20.dp))
+                Surface(
+                    color = SurfaceWhite.copy(alpha = 0.85f),
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, BorderHairline.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .clickable { onNavigateBack() }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "返回对话",
+                            tint = TextPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
-                    IconButton(onClick = onRefresh) {
-                        Icon(AppIcons.Refresh, contentDescription = "刷新", tint = TextSecondary, modifier = Modifier.size(18.dp))
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("节点与服务器", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+                    Text("自由添加、固定置顶与管理你的 Antigravity 网关节点", fontSize = 11.5.sp, color = TextSecondary)
+                }
+                Spacer(Modifier.width(8.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        color = SurfaceWhite.copy(alpha = 0.85f),
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, BorderHairline.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                isCreatingNew = true
+                                editingProfile = ServerProfile(name = "", baseUrl = "https://", token = "")
+                            }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(AppIcons.Plus, contentDescription = "添加服务器", tint = PrimaryBlue, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                    Surface(
+                        color = SurfaceWhite.copy(alpha = 0.85f),
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, BorderHairline.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .clickable { onRefresh() }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(AppIcons.Refresh, contentDescription = "刷新", tint = TextSecondary, modifier = Modifier.size(17.dp))
+                        }
                     }
                 }
             }
         }
 
         if (state.isCheckingServer) {
-            LinearProgressIndicator(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .clip(RoundedCornerShape(50)),
-                color = PrimaryBlue
-            )
+            item(key = "servers_loading") {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp)
+                        .clip(RoundedCornerShape(50)),
+                    color = PrimaryBlue
+                )
+            }
         }
 
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            // Lab Edition Exclusive: On-Device Termux Snapdragon High-Compute Local Node Panel
-            if (BuildConfig.ENABLE_LOCAL_TERMUX) {
-                item {
-                    val termuxCmd = "curl -fsSL https://raw.githubusercontent.com/Quanlucky/AGYPocket/main/server/deploy-termux.sh -o deploy-termux.sh && bash deploy-termux.sh"
-                    val hasLocalNode = state.servers.any { it.baseUrl.contains("127.0.0.1") || it.baseUrl.contains("localhost") }
-                    LiquidGlassSurface(
-                        shape = RoundedCornerShape(24.dp),
-                        alphaMultiplier = 1.02f,
-                        accentBorder = state.localTermuxOnline,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("本机 Termux 高算力节点 (Lab)", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
-                                    Text("直连本机 127.0.0.1:8765，释放手机大内存跑 Verilator 与本地编译", fontSize = 11.5.sp, color = TextSecondary)
-                                }
-                                Surface(
-                                    color = if (state.localTermuxOnline) SuccessGreenSoft else SurfaceMuted,
-                                    shape = RoundedCornerShape(50),
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .clickable { onProbeLocalTermux() }
-                                ) {
-                                    Text(
-                                        text = if (state.localTermuxOnline) "本机运行中" else "点击检测",
-                                        fontSize = 10.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = if (state.localTermuxOnline) SuccessGreen else TextSecondary,
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                                    )
-                                }
-                            }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Surface(
-                                    color = PrimaryBlueSoft,
-                                    shape = RoundedCornerShape(50),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(50))
-                                        .clickable {
-                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                            cm.setPrimaryClip(ClipData.newPlainText("Termux Deploy", termuxCmd))
-                                            onCopyToast("已复制 Termux 一键部署命令，去 Termux 粘贴执行即可")
-                                        }
-                                ) {
-                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 8.dp)) {
-                                        Text("复制部署命令", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = PrimaryBlue)
-                                    }
-                                }
-                                Surface(
-                                    color = SurfaceMuted.copy(alpha = 0.72f),
-                                    shape = RoundedCornerShape(50),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(50))
-                                        .clickable {
-                                            val launch = context.packageManager.getLaunchIntentForPackage("com.termux")
-                                            if (launch != null) {
-                                                context.startActivity(launch)
-                                            } else {
-                                                onCopyToast("未检测到 Termux，建议从 F-Droid 或 GitHub 安装最新版 Termux")
-                                            }
-                                        }
-                                ) {
-                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 8.dp)) {
-                                        Text("打开 Termux", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
-                                    }
-                                }
-                            }
-
-                            if (!hasLocalNode) {
-                                Button(
-                                    onClick = {
-                                        isCreatingNew = true
-                                        editingProfile = ServerProfile(
-                                            name = "本机 Termux 算力节点",
-                                            baseUrl = "http://127.0.0.1:8765",
-                                            token = "",
-                                            note = "本机 0 延迟大内存 Linux 节点 (agy-pocket-start)",
-                                            isPinned = true
-                                        )
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = SolidBlueButton),
-                                    shape = RoundedCornerShape(50),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Icon(AppIcons.Plus, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
-                                    Spacer(Modifier.width(5.dp))
-                                    Text("一键填入本机 127.0.0.1:8765 节点", fontSize = 12.sp, color = Color.White, fontWeight = FontWeight.SemiBold)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            val activeSrv = state.activeServer
-            if (activeSrv != null) {
-                item {
-                    ServerHealthDashboard(info = state.serverInfo, serverName = activeSrv.name)
-                }
-
-                item {
-                    LiquidGlassSurface(
-                        shape = RoundedCornerShape(24.dp),
-                        alphaMultiplier = 0.94f,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        UsageQuotaPanel(
-                            usage = state.usageInfo,
-                            isLoading = state.isLoadingUsage,
-                            onRefresh = onRefreshUsage,
-                            modifier = Modifier.padding(14.dp)
-                        )
-                    }
-                }
-            }
-
-            item {
+        // ===== 1. Server Nodes List First (Immediate switching & management without scrolling past banners) =====
+        item(key = "servers_list_header") {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -514,8 +426,171 @@ fun ServersScreen(
                     }
                 }
             }
+
+            // ===== 2. Active Node Health & Plan Quota =====
+            val activeSrv = state.activeServer
+            if (activeSrv != null) {
+                item(key = "active_server_health") {
+                    ServerHealthDashboard(info = state.serverInfo, serverName = activeSrv.name)
+                }
+
+                item(key = "active_server_quota") {
+                    LiquidGlassSurface(
+                        shape = RoundedCornerShape(24.dp),
+                        alphaMultiplier = 0.94f,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        UsageQuotaPanel(
+                            usage = state.usageInfo,
+                            isLoading = state.isLoadingUsage,
+                            onRefresh = onRefreshUsage,
+                            modifier = Modifier.padding(14.dp)
+                        )
+                    }
+                }
+            }
+
+            // ===== 3. Collapsible On-Device Termux Toolkit (tucked cleanly at bottom, collapsed by default) =====
+            if (BuildConfig.ENABLE_LOCAL_TERMUX) {
+                item(key = "termux_toolkit_card") {
+                    val remoteServerBase = state.servers
+                        .firstOrNull { !it.baseUrl.contains("127.0.0.1") && !it.baseUrl.contains("localhost") }
+                        ?.baseUrl
+                        ?.trimEnd('/')
+                    val termuxCmd = if (!remoteServerBase.isNullOrBlank()) {
+                        "curl -fsSLk $remoteServerBase/deploy/termux.sh -o deploy-termux.sh && bash deploy-termux.sh"
+                    } else {
+                        "curl -fsSL https://raw.githubusercontent.com/Quanlucky/AGYPocket/main/server/deploy-termux.sh -o deploy-termux.sh && bash deploy-termux.sh"
+                    }
+                    val hasLocalNode = state.servers.any { it.baseUrl.contains("127.0.0.1") || it.baseUrl.contains("localhost") }
+                    LiquidGlassSurface(
+                        shape = RoundedCornerShape(24.dp),
+                        alphaMultiplier = 0.96f,
+                        accentBorder = termuxPanelExpanded && state.localTermuxOnline,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable { termuxPanelExpanded = !termuxPanelExpanded }
+                                    .padding(vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("本机 Termux 算力节点工具", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+                                    Text(
+                                        if (hasLocalNode) "本机 127.0.0.1:8765 状态检测、启动与部署脚本" else "在手机本地跑 Linux 与大内存编译，点此展开配置",
+                                        fontSize = 11.5.sp,
+                                        color = TextSecondary
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Surface(
+                                        color = if (state.localTermuxOnline) SuccessGreenSoft else SurfaceMuted,
+                                        shape = RoundedCornerShape(50),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .clickable { onProbeLocalTermux() }
+                                    ) {
+                                        Text(
+                                            text = if (state.localTermuxOnline) "运行中" else "检测",
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (state.localTermuxOnline) SuccessGreen else TextSecondary,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.5.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = if (termuxPanelExpanded) "收起 ▴" else "展开 ▾",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = PrimaryBlue
+                                    )
+                                }
+                            }
+
+                            AnimatedVisibility(
+                                visible = termuxPanelExpanded,
+                                enter = expandVertically(tween(180)) + fadeIn(tween(150)),
+                                exit = shrinkVertically(tween(150)) + fadeOut(tween(120))
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(top = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Surface(
+                                            color = PrimaryBlueSoft,
+                                            shape = RoundedCornerShape(50),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(50))
+                                                .clickable {
+                                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                    cm.setPrimaryClip(ClipData.newPlainText("Termux Deploy", termuxCmd))
+                                                    onCopyToast("已复制 Termux 一键部署命令，去 Termux 粘贴执行即可")
+                                                }
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 8.dp)) {
+                                                Text("复制部署命令", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = PrimaryBlue)
+                                            }
+                                        }
+                                        Surface(
+                                            color = SurfaceMuted.copy(alpha = 0.72f),
+                                            shape = RoundedCornerShape(50),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(50))
+                                                .clickable {
+                                                    val launch = context.packageManager.getLaunchIntentForPackage("com.termux")
+                                                    if (launch != null) {
+                                                        context.startActivity(launch)
+                                                    } else {
+                                                        onCopyToast("未检测到 Termux，建议从 F-Droid 或 GitHub 安装最新版 Termux")
+                                                    }
+                                                }
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 8.dp)) {
+                                                Text("打开 Termux", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                                            }
+                                        }
+                                    }
+
+                                    if (!hasLocalNode) {
+                                        Button(
+                                            onClick = {
+                                                isCreatingNew = true
+                                                editingProfile = ServerProfile(
+                                                    name = "本机 Termux 算力节点",
+                                                    baseUrl = "http://127.0.0.1:8765",
+                                                    token = "",
+                                                    note = "本机 0 延迟大内存 Linux 节点 (agy-pocket-start)",
+                                                    isPinned = true
+                                                )
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = SolidBlueButton),
+                                            shape = RoundedCornerShape(50),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Icon(AppIcons.Plus, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                                            Spacer(Modifier.width(5.dp))
+                                            Text("一键填入本机 127.0.0.1:8765 节点", fontSize = 12.sp, color = Color.White, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-    }
 
     val delSrv = pendingDeleteServer
     if (delSrv != null) {

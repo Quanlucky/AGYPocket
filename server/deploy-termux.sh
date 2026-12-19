@@ -1,12 +1,20 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # ==============================================================================
-# AGY Pocket Lab — Android Termux 本机高算力 Linux 节点一键部署脚本
-# 作用：把你的旗舰安卓手机（如骁龙 8+/8 Gen 3, 12GB+ RAM）变成 127.0.0.1:8765
-#       本地零延迟 Antigravity + Verilog/Verilator/Python 工作站，不消耗云服务器内存！
-# 用法（在 Termux 中执行）：
-#   bash deploy-termux.sh
+# AGY Pocket — Android Termux 本机高算力 Linux 节点一键部署脚本
+# 作用：把你的安卓手机变成 127.0.0.1:8765 本地零延迟 Antigravity + Python/Verilog
+#       工作站，充分利用手机大内存进行本地编译与仿真！
+# 用法（在 Termux 中执行，任选其一）：
+#   1) 从已部署的云端网关下载（无需访问 GitHub）：
+#      curl -fsSLk https://<服务器IP>:8765/deploy/termux.sh -o deploy-termux.sh && bash deploy-termux.sh
+#   2) 直接从 GitHub 下载（公开仓库）：
+#      curl -fsSL https://raw.githubusercontent.com/Quanlucky/AGYPocket/main/server/deploy-termux.sh -o deploy-termux.sh && bash deploy-termux.sh
+#   3) 将 server/ 目录下的 deploy-termux.sh 与 server.py 放在同目录直接运行：
+#      bash deploy-termux.sh
 # ==============================================================================
 set -euo pipefail
+
+# server.py 下载源（通过网关 /deploy/termux.sh 下载时会自动填入网关地址）
+AGY_POCKET_BASE="${AGY_POCKET_BASE:-}"
 
 if [ -z "${PREFIX:-}" ] || [[ "$PREFIX" != *"com.termux"* ]]; then
   echo "[!] 请在 Android Termux 应用内运行本脚本。"
@@ -14,7 +22,7 @@ if [ -z "${PREFIX:-}" ] || [[ "$PREFIX" != *"com.termux"* ]]; then
 fi
 
 echo "============================================================"
-echo " AGY Pocket Lab — 本机 Termux 高算力节点部署向导"
+echo " AGY Pocket — 本机 Termux 高算力节点部署向导"
 echo "============================================================"
 
 echo "[1/5] 安装 Termux 基础工具 (python / git / proot-distro / curl)..."
@@ -27,9 +35,17 @@ mkdir -p "$HOME/projects" "$HOME/agy-pocket"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ -f "$SCRIPT_DIR/server.py" ]; then
   cp "$SCRIPT_DIR/server.py" "$HOME/agy-pocket/server.py"
+elif [ -n "$AGY_POCKET_BASE" ]; then
+  echo "  -> 本地未找到 server.py，从 $AGY_POCKET_BASE 拉取..."
+  curl -fsSLk "$AGY_POCKET_BASE/deploy/server.py" -o "$HOME/agy-pocket/server.py"
 else
   echo "  -> 本地未找到 server.py，尝试从 GitHub 拉取..."
-  curl -fsSL "https://raw.githubusercontent.com/Quanlucky/AGYPocket/main/server/server.py" -o "$HOME/agy-pocket/server.py"
+  if ! curl -fsSL "https://raw.githubusercontent.com/Quanlucky/AGYPocket/main/server/server.py" -o "$HOME/agy-pocket/server.py"; then
+    echo "[!] 无法自动下载 server.py（仓库可能为私有或网络受限）。"
+    echo "    请将 server.py 放到本脚本同一目录，或通过已部署网关下载："
+    echo "    AGY_POCKET_BASE=https://<服务器IP>:8765 bash deploy-termux.sh"
+    exit 1
+  fi
 fi
 chmod +x "$HOME/agy-pocket/server.py"
 
@@ -61,7 +77,13 @@ proot-distro login ubuntu --bind "$HOME/projects:/root/projects" --bind "$HOME/a
   set -e
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
-  apt-get install -y -qq python3 git curl ca-certificates iverilog make g++ >/dev/null
+  apt-get install -y -qq python3 git curl ca-certificates tzdata iverilog make g++ >/dev/null
+  HOST_TZ="$(getprop persist.sys.timezone 2>/dev/null || /system/bin/getprop persist.sys.timezone 2>/dev/null || true)"
+  HOST_TZ="${HOST_TZ:-Asia/Shanghai}"
+  if [ -f "/usr/share/zoneinfo/$HOST_TZ" ]; then
+    ln -snf "/usr/share/zoneinfo/$HOST_TZ" /etc/localtime
+    echo "$HOST_TZ" > /etc/timezone
+  fi
   if ! command -v agy >/dev/null 2>&1 && [ ! -x "$HOME/.local/bin/agy" ]; then
     echo "  -> 正在安装 Antigravity CLI (Linux ARM64)..."
     curl -fsSL https://antigravity.google/install.sh | bash || echo "  [提示] 如未自动装上 agy，请稍后运行 agy-pocket-shell 手动安装。"
@@ -78,7 +100,7 @@ exec proot-distro login ubuntu \
   --shared-tmp \
   --bind "$HOME/projects:/root/projects" \
   --bind "$HOME/agy-pocket:/root/agy-pocket" \
-  -- bash -lc 'export PATH="$HOME/.local/bin:$PATH"; python3 /root/agy-pocket/server.py --config /root/agy-pocket/config.json'
+  -- bash -lc 'HOST_TZ="$(getprop persist.sys.timezone 2>/dev/null || /system/bin/getprop persist.sys.timezone 2>/dev/null || true)"; export TZ="${HOST_TZ:-Asia/Shanghai}" PATH="$HOME/.local/bin:$PATH"; python3 /root/agy-pocket/server.py --config /root/agy-pocket/config.json'
 EOF
 chmod +x "$PREFIX/bin/agy-pocket-start"
 
@@ -96,7 +118,7 @@ cat > "$PREFIX/bin/agy-pocket-info" <<'EOF'
 #!/data/data/com.termux/files/usr/bin/bash
 TOKEN=$(python3 -c "import json; print(json.load(open('$HOME/agy-pocket/config.json')).get('token',''))")
 echo "============================================================"
-echo " AGY Pocket Lab 本机节点配置（填入手机 App 节点页）"
+echo " AGY Pocket 本机节点配置（填入手机 App 节点页）"
 echo " 地址  : http://127.0.0.1:8765"
 echo " Token : $TOKEN"
 echo " 工作区: $HOME/projects"

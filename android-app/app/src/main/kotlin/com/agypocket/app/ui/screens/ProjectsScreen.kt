@@ -29,6 +29,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -146,86 +147,122 @@ fun ProjectsScreen(
         }
     }
 
-    Column(
+    LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .statusBarsPadding()
-            .navigationBarsPadding()
+            .navigationBarsPadding(),
+        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Floating Liquid Glass Header
-        LiquidGlassSurface(
-            shape = RoundedCornerShape(22.dp),
-            alphaMultiplier = 1.05f,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp)
-        ) {
+        // Scrollable Airy Header (consistent with Settings & Servers screens, never blocks content)
+        item(key = "projects_header") {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                    .padding(horizontal = 2.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                IconButton(onClick = onNavigateBack) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回对话", tint = TextPrimary)
+                Surface(
+                    color = SurfaceWhite.copy(alpha = 0.85f),
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, BorderHairline.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .clickable { onNavigateBack() }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "返回对话",
+                            tint = TextPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
-                Column(modifier = Modifier.weight(1f).padding(start = 2.dp)) {
-                    Text("项目与 Git", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("项目与 Git", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
                     Text(
                         text = state.serverInfo.workspaceRoot.ifBlank { "当前服务器工作区" },
-                        fontSize = 11.sp,
+                        fontSize = 11.5.sp,
                         color = TextSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Spacer(Modifier.width(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Surface(
                         color = PrimaryBlueSoft,
                         shape = RoundedCornerShape(50),
                         border = BorderStroke(1.dp, PrimaryBlueBorder),
-                        modifier = Modifier.clickable { showCloneDialog = true }
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable { showCloneDialog = true }
                     ) {
                         Text(
-                            text = "克隆仓库",
+                            text = "克隆",
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = PrimaryBlue,
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                         )
                     }
-                    IconButton(onClick = { showCreateDialog = true }) {
-                        Icon(AppIcons.Plus, contentDescription = "新建项目", tint = PrimaryBlue, modifier = Modifier.size(20.dp))
+                    Surface(
+                        color = SurfaceWhite.copy(alpha = 0.85f),
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, BorderHairline.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .clickable { showCreateDialog = true }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(AppIcons.Plus, contentDescription = "新建项目", tint = PrimaryBlue, modifier = Modifier.size(17.dp))
+                        }
                     }
-                    IconButton(onClick = onRefresh) {
-                        Icon(AppIcons.Refresh, contentDescription = "刷新", tint = TextSecondary, modifier = Modifier.size(18.dp))
+                    Surface(
+                        color = SurfaceWhite.copy(alpha = 0.85f),
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, BorderHairline.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .clickable { onRefresh() }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(AppIcons.Refresh, contentDescription = "刷新", tint = TextSecondary, modifier = Modifier.size(16.dp))
+                        }
                     }
                 }
             }
         }
 
         if (state.isBusyProjectOp || state.isLoadingProjects) {
-            LinearProgressIndicator(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .clip(RoundedCornerShape(50)),
-                color = PrimaryBlue
-            )
+            item(key = "projects_loading") {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp)
+                        .clip(RoundedCornerShape(50)),
+                    color = PrimaryBlue
+                )
+            }
         }
 
         // Active Project Actions Card (Liquid Glass)
         if (state.activeProject.isNotBlank()) {
-            LiquidGlassSurface(
-                shape = RoundedCornerShape(24.dp),
-                alphaMultiplier = 1.04f,
-                accentBorder = true,
-                shadowElevation = 2.dp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 8.dp)
-            ) {
+            item(key = "active_project_card") {
+                LiquidGlassSurface(
+                    shape = RoundedCornerShape(24.dp),
+                    alphaMultiplier = 1.04f,
+                    accentBorder = true,
+                    shadowElevation = 2.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -399,19 +436,22 @@ fun ProjectsScreen(
                     }
                 }
             }
+            }
         }
 
         if (!state.projectsError.isNullOrBlank()) {
-            Text(
-                text = state.projectsError,
-                color = ErrorRed,
-                fontSize = 13.sp,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-            )
+            item(key = "projects_error") {
+                Text(
+                    text = state.projectsError,
+                    color = ErrorRed,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                )
+            }
         }
 
         if (state.projects.isEmpty() && !state.isLoadingProjects) {
-            Box(modifier = Modifier.fillMaxSize().padding(28.dp), contentAlignment = Alignment.Center) {
+            item(key = "projects_empty") {
                 LiquidGlassSurface(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -422,7 +462,7 @@ fun ProjectsScreen(
                         Text("当前工作区还没有项目", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = TextPrimary)
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            "可以点右上角「克隆仓库」拉取 GitHub 项目，点「+」新建目录，或直接去「对话」页自由聊天。",
+                            "可以点右上角「克隆」拉取 GitHub 项目，点「+」新建目录，或直接去「对话」页自由聊天。",
                             color = TextSecondary,
                             fontSize = 13.sp
                         )
@@ -430,18 +470,12 @@ fun ProjectsScreen(
                 }
             }
         } else {
-            LazyColumn(
-                modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                items(state.projects, key = { it.name }) { proj ->
-                    ProjectRowCard(
-                        project = proj,
-                        isSelected = proj.name == state.activeProject,
-                        onClick = { onSelectProject(proj.name) }
-                    )
-                }
+            items(state.projects, key = { it.name }) { proj ->
+                ProjectRowCard(
+                    project = proj,
+                    isSelected = proj.name == state.activeProject,
+                    onClick = { onSelectProject(proj.name) }
+                )
             }
         }
     }

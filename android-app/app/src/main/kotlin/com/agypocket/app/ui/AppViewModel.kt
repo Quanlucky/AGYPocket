@@ -865,7 +865,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = client.fetchConversations(server, "")
             res.onSuccess { list ->
-                _state.update { it.copy(conversations = list) }
+                _state.update { st ->
+                    val activeId = st.activeConversationId
+                    val matchedTitle = if (activeId.isNotBlank()) {
+                        list.firstOrNull { it.conversationId == activeId }?.title?.trim().orEmpty()
+                    } else ""
+                    st.copy(
+                        conversations = list,
+                        activeConversationTitle = if (matchedTitle.isNotBlank()) matchedTitle else st.activeConversationTitle
+                    )
+                }
             }
         }
     }
@@ -1469,11 +1478,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     is StreamEvent.Done -> {
                         finished = true
-                        if (event.conversationId.isNotBlank()) {
+                        if (event.conversationId.isNotBlank() || event.title.isNotBlank()) {
                             _state.update { st ->
-                                val isBranch = st.activeConversationSource == "branch" || event.conversationId.startsWith("branch_") || event.conversationId.startsWith("branch-")
+                                val resolvedId = event.conversationId.ifBlank { st.activeConversationId }
+                                val isBranch = st.activeConversationSource == "branch" || resolvedId.startsWith("branch_") || resolvedId.startsWith("branch-")
+                                val updatedTitle = event.title.trim().ifBlank { st.activeConversationTitle }
+                                val updatedConvs = if (event.title.isNotBlank() && resolvedId.isNotBlank()) {
+                                    st.conversations.map { item ->
+                                        if (item.conversationId == resolvedId) item.copy(title = updatedTitle) else item
+                                    }
+                                } else st.conversations
                                 st.copy(
-                                    activeConversationId = event.conversationId,
+                                    conversations = updatedConvs,
+                                    activeConversationId = resolvedId,
+                                    activeConversationTitle = updatedTitle,
                                     activeConversationSource = if (isBranch) "branch" else "cli"
                                 )
                             }

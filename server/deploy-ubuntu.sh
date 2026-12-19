@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # ==============================================================================
-# AGY Pocket Ubuntu 一键部署脚本
-# 适用于 1GB RAM + 2GB Swap 的 Azure Ubuntu 服务器（保护现有 Xray / 3X-UI）
+# AGY Pocket Ubuntu / Debian 一键部署脚本
+# 适用于 1GB RAM + 2GB Swap 的轻量云服务器 / 自建 Linux 主机（带内存保护）
 # ==============================================================================
 
 PORT="${AGY_GATEWAY_PORT:-8765}"
@@ -62,11 +62,11 @@ echo "[4/6] 安装官方 Antigravity CLI (agy)..."
 AGY_BIN=""
 if [[ "${RUN_USER}" == "$(whoami)" ]]; then
   if ! command -v agy >/dev/null 2>&1; then
-    curl -fsSL https://antigravity.google/cli/install.sh | bash
+    curl -fsSL https://antigravity.google/install.sh | bash || curl -fsSL https://antigravity.google/cli/install.sh | bash
   fi
   AGY_BIN="$(command -v agy || echo "${RUN_HOME}/.local/bin/agy")"
 else
-  su - "${RUN_USER}" -c 'command -v agy >/dev/null 2>&1 || (curl -fsSL https://antigravity.google/cli/install.sh | bash)'
+  su - "${RUN_USER}" -c 'command -v agy >/dev/null 2>&1 || (curl -fsSL https://antigravity.google/install.sh | bash || curl -fsSL https://antigravity.google/cli/install.sh | bash)'
   AGY_BIN="$(su - "${RUN_USER}" -c 'command -v agy || echo "$HOME/.local/bin/agy"')"
 fi
 echo "  agy CLI 路径: ${AGY_BIN}"
@@ -76,6 +76,10 @@ echo "[5/6] 安装 AGY Pocket 网关到 ${INSTALL_DIR}..."
 ${SUDO} mkdir -p "${INSTALL_DIR}" "${WORKSPACE_DIR}"
 ${SUDO} cp "${SCRIPT_DIR}/server.py" "${INSTALL_DIR}/server.py"
 ${SUDO} chmod +x "${INSTALL_DIR}/server.py"
+if [[ -f "${SCRIPT_DIR}/deploy-termux.sh" ]]; then
+  ${SUDO} cp "${SCRIPT_DIR}/deploy-termux.sh" "${INSTALL_DIR}/deploy-termux.sh"
+  ${SUDO} chmod +x "${INSTALL_DIR}/deploy-termux.sh"
+fi
 
 CONFIG_FILE="${INSTALL_DIR}/config.json"
 if [[ ! -f "${CONFIG_FILE}" ]]; then
@@ -99,7 +103,7 @@ fi
 ${SUDO} chown -R "${RUN_USER}:${RUN_USER}" "${INSTALL_DIR}" "${WORKSPACE_DIR}"
 
 echo ""
-echo "[6/6] 配置 systemd 守护进程（带低优先级与内存保护，不影响 Xray / 3X-UI）..."
+echo "[6/6] 配置 systemd 守护进程（带低优先级与内存保护）..."
 RUN_UID="$(id -u "${RUN_USER}")"
 ${SUDO} loginctl enable-linger "${RUN_USER}" 2>/dev/null || true
 
@@ -125,7 +129,7 @@ ExecStart=/usr/bin/python3 ${INSTALL_DIR}/server.py --config ${CONFIG_FILE}
 Restart=on-failure
 RestartSec=3
 
-# 资源与稳定性保护：确保不会拖慢或挤掉现有 Xray 服务
+# 资源与稳定性保护：避免在 1GB 轻量主机上拖慢其他常驻服务
 Nice=10
 CPUQuota=80%
 MemoryHigh=550M
@@ -160,7 +164,7 @@ echo "  ⚠️ 最后还差 2 步（只需做一次）："
 echo "  1. 登录你的 Antigravity 账号（刷现有月卡额度，免 API Key）："
 echo "       agy login --no-browser"
 echo "     按提示把链接复制到电脑浏览器登录，贴回授权码即可。"
-echo "  2. 在 Azure 控制台 -> 网络(NSG) 入站规则中，放行 TCP 端口 ${PORT}。"
+echo "  2. 在云服务器防火墙 / 安全组入站规则中，放行 TCP 端口 ${PORT}。"
 echo ""
 echo "  完成后，打开手机上的 AGY Pocket App，填入上面的地址和密钥即可开控！"
 echo "============================================================"

@@ -706,6 +706,7 @@ private fun AntigravitySidebarDrawer(
     }
 
     val expandedProjects = remember(state.activeServerId) { mutableStateMapOf<String, Boolean>() }
+    val expandedBranchParents = remember(state.activeServerId) { mutableStateMapOf<String, Boolean>() }
     val showAllInProject = remember(state.activeServerId) { mutableStateMapOf<String, Boolean>() }
     var showAllStandalone by remember(state.activeServerId) { mutableStateOf(false) }
     var showSearchBar by remember { mutableStateOf(false) }
@@ -1138,19 +1139,29 @@ private fun AntigravitySidebarDrawer(
                             } else {
                                 visibleConvs.forEach { conv ->
                                     val childBranches = branchesByParent[conv.conversationId].orEmpty()
+                                    val branchesExpanded = expandedBranchParents[conv.conversationId] == true
                                     item(key = "pconv_${group.name}_${conv.conversationId}") {
                                         DesktopStyleConversationRow(
                                             conv = conv,
                                             isActive = conv.conversationId == state.activeConversationId && currentPage == 0,
                                             branchCount = childBranches.size,
+                                            branchesExpanded = branchesExpanded,
                                             isBranch = false,
                                             showDeleteButton = manageDeleteMode,
-                                            onClick = { onSelectConversation(conv) },
+                                            onClick = {
+                                                if (childBranches.isNotEmpty()) {
+                                                    expandedBranchParents[conv.conversationId] = true
+                                                }
+                                                onSelectConversation(conv)
+                                            },
+                                            onToggleBranches = if (childBranches.isNotEmpty()) {
+                                                { expandedBranchParents[conv.conversationId] = !branchesExpanded }
+                                            } else null,
                                             onRequestDelete = { pendingDeleteConv = conv },
                                             modifier = Modifier.padding(start = 18.dp)
                                         )
                                     }
-                                    if (childBranches.isNotEmpty()) {
+                                    if (childBranches.isNotEmpty() && branchesExpanded) {
                                         items(childBranches, key = { "pbr_${conv.conversationId}_${it.conversationId}" }) { br ->
                                             DesktopStyleConversationRow(
                                                 conv = br,
@@ -1241,18 +1252,28 @@ private fun AntigravitySidebarDrawer(
                     val visibleStandalone = if (showAllStandalone) standaloneConvs else standaloneConvs.take(12)
                     visibleStandalone.forEach { conv ->
                         val childBranches = branchesByParent[conv.conversationId].orEmpty()
+                        val branchesExpanded = expandedBranchParents[conv.conversationId] == true
                         item(key = "solo_${conv.conversationId}") {
                             DesktopStyleConversationRow(
                                 conv = conv,
                                 isActive = conv.conversationId == state.activeConversationId && currentPage == 0,
                                 branchCount = childBranches.size,
+                                branchesExpanded = branchesExpanded,
                                 isBranch = false,
                                 showDeleteButton = manageDeleteMode,
-                                onClick = { onSelectConversation(conv) },
+                                onClick = {
+                                    if (childBranches.isNotEmpty()) {
+                                        expandedBranchParents[conv.conversationId] = true
+                                    }
+                                    onSelectConversation(conv)
+                                },
+                                onToggleBranches = if (childBranches.isNotEmpty()) {
+                                    { expandedBranchParents[conv.conversationId] = !branchesExpanded }
+                                } else null,
                                 onRequestDelete = { pendingDeleteConv = conv }
                             )
                         }
-                        if (childBranches.isNotEmpty()) {
+                        if (childBranches.isNotEmpty() && branchesExpanded) {
                             items(childBranches, key = { "sbr_${conv.conversationId}_${it.conversationId}" }) { br ->
                                 DesktopStyleConversationRow(
                                     conv = br,
@@ -1543,9 +1564,11 @@ private fun DesktopStyleConversationRow(
     conv: ConversationItem,
     isActive: Boolean,
     branchCount: Int,
+    branchesExpanded: Boolean = false,
     isBranch: Boolean,
     showDeleteButton: Boolean,
     onClick: () -> Unit,
+    onToggleBranches: (() -> Unit)? = null,
     onRequestDelete: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1597,13 +1620,32 @@ private fun DesktopStyleConversationRow(
             }
             Spacer(Modifier.width(6.dp))
             if (branchCount > 0 && !showDeleteButton) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(end = 5.dp)
+                Surface(
+                    color = if (branchesExpanded) PrimaryBlueSoft else SurfaceMuted.copy(alpha = 0.72f),
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier
+                        .padding(end = 5.dp)
+                        .clip(RoundedCornerShape(50))
+                        .clickable { onToggleBranches?.invoke() }
                 ) {
-                    Icon(AppIcons.GitBranch, contentDescription = null, tint = TextTertiary, modifier = Modifier.size(11.dp))
-                    Spacer(Modifier.width(2.dp))
-                    Text("$branchCount", fontSize = 10.5.sp, color = TextTertiary)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.5.dp)
+                    ) {
+                        Icon(
+                            AppIcons.GitBranch,
+                            contentDescription = if (branchesExpanded) "收起分支" else "展开分支",
+                            tint = if (branchesExpanded) PrimaryBlue else TextSecondary,
+                            modifier = Modifier.size(11.dp)
+                        )
+                        Spacer(Modifier.width(2.5.dp))
+                        Text(
+                            text = if (branchesExpanded) "$branchCount ▾" else "$branchCount ▸",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (branchesExpanded) PrimaryBlue else TextSecondary
+                        )
+                    }
                 }
             }
             if (showDeleteButton) {

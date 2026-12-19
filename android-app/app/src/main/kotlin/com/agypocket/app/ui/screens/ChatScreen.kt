@@ -40,6 +40,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -406,7 +407,7 @@ fun ChatScreen(
                         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(18.dp)
                     ) {
-                        items(displayMessages, key = { it.id }) { msg ->
+                        itemsIndexed(displayMessages, key = { idx, msg -> "${msg.id}_$idx" }) { _, msg ->
                             ChatBubble(
                                 msg = msg,
                                 activeModelName = state.selectedModelDisplayName,
