@@ -46,9 +46,11 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
@@ -60,7 +62,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.SnackbarHost
@@ -73,7 +74,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -95,15 +95,20 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import java.io.File
 import com.agypocket.app.model.ConversationItem
 import com.agypocket.app.ui.AppUiState
 import com.agypocket.app.ui.AppViewModel
+import com.agypocket.app.ui.components.GlobalMediaPreviewOverlays
 import com.agypocket.app.ui.screens.ChatScreen
 import com.agypocket.app.ui.screens.ProjectFileAndVcdOverlays
 import com.agypocket.app.ui.screens.ProjectsScreen
 import com.agypocket.app.ui.screens.ServersScreen
+import com.agypocket.app.ui.screens.ServerResourceOverviewCard
 import com.agypocket.app.ui.screens.SettingsScreen
 import com.agypocket.app.ui.screens.UsageQuotaPanel
 import com.agypocket.app.ui.screens.formatUsageShortSummary
@@ -111,9 +116,16 @@ import com.agypocket.app.ui.theme.AGYPocketTheme
 import com.agypocket.app.ui.theme.AppIcons
 import com.agypocket.app.ui.theme.BorderHairline
 import com.agypocket.app.ui.theme.ErrorRed
+import com.agypocket.app.ui.theme.LiquidBottomSheet
+import com.agypocket.app.ui.theme.LiquidSheetPortalHost
+import com.agypocket.app.ui.theme.LiquidSheetPortalState
 import com.agypocket.app.ui.theme.LiquidWallpaperBackground
 import com.agypocket.app.ui.theme.LocalAppPalette
+import com.agypocket.app.ui.theme.LocalLiquidSheetPortal
 import com.agypocket.app.ui.theme.LocalLiquidTheme
+import com.agypocket.app.ui.theme.liquidBackdropBlur
+import com.agypocket.app.ui.theme.liquidGlassScrimColor
+import com.agypocket.app.ui.theme.liquidGlassSheetColor
 import com.agypocket.app.ui.theme.PrimaryBlue
 import com.agypocket.app.ui.theme.PrimaryBlueSoft
 import com.agypocket.app.ui.theme.SolidBlueButton
@@ -182,7 +194,7 @@ class MainActivity : ComponentActivity() {
             val state by vm.state.collectAsState()
             val isDark = resolveIsDarkTheme(state.themeConfig.darkMode)
 
-            SideEffect {
+            LaunchedEffect(isDark) {
                 val barStyle = if (isDark) {
                     SystemBarStyle.dark(Color.TRANSPARENT)
                 } else {
@@ -212,6 +224,22 @@ class MainActivity : ComponentActivity() {
 
                 DisposableEffect(Unit) {
                     onDispose { audioRecorder.cancel() }
+                }
+
+                // Auto-save active voice recording if the user switches apps or locks screen mid-recording!
+                val lifecycleOwner = LocalLifecycleOwner.current
+                DisposableEffect(lifecycleOwner) {
+                    val observer = LifecycleEventObserver { _, event ->
+                        if (event == Lifecycle.Event.ON_STOP && isRecordingVoice) {
+                            isRecordingVoice = false
+                            val res = audioRecorder.stopAndGetFile()
+                            if (res != null) {
+                                vm.attachRecordedAudio(res.first, res.second)
+                            }
+                        }
+                    }
+                    lifecycleOwner.lifecycle.addObserver(observer)
+                    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
                 }
 
                 LaunchedEffect(isRecordingVoice) {
@@ -280,7 +308,7 @@ class MainActivity : ComponentActivity() {
                     contract = ActivityResultContracts.GetContent()
                 ) { uri ->
                     if (uri != null) {
-                        vm.attachImageUri(uri, "gallery_${System.currentTimeMillis() % 10000}.jpg")
+                        vm.attachImageUri(uri, "gallery_${System.currentTimeMillis() % 100000}.jpg")
                     }
                 }
 
@@ -290,7 +318,7 @@ class MainActivity : ComponentActivity() {
                 ) { success ->
                     val uri = pendingCameraUri
                     if (success && uri != null) {
-                        vm.attachImageUri(uri, "camera_${System.currentTimeMillis() % 10000}.jpg")
+                        vm.attachImageUri(uri, "camera_${System.currentTimeMillis() % 100000}.jpg")
                     }
                 }
 
@@ -320,17 +348,23 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                BackHandler(enabled = drawerState.isOpen || showUsageSheet || currentPage != 0) {
+                val sheetPortal = remember { LiquidSheetPortalState() }
+
+                BackHandler(enabled = drawerState.isOpen || sheetPortal.isOpen || showUsageSheet || currentPage != 0) {
                     when {
+                        sheetPortal.isOpen -> sheetPortal.dismissCurrent()
                         drawerState.isOpen -> scope.launch { drawerState.close() }
                         showUsageSheet -> showUsageSheet = false
                         currentPage != 0 -> currentPage = 0
                     }
                 }
 
-                CompositionLocalProvider(LocalLiquidTheme provides state.themeConfig) {
+                CompositionLocalProvider(
+                    LocalLiquidTheme provides state.themeConfig,
+                    LocalLiquidSheetPortal provides sheetPortal
+                ) {
                     Box(modifier = Modifier.fillMaxSize()) {
-                        // Ultra-lightweight GPU-cached fluid gradient backdrop (ZERO blur overhead)
+                        // Ultra-lightweight GPU-cached fluid gradient backdrop
                         LiquidWallpaperBackground(
                             config = state.themeConfig,
                             modifier = Modifier.fillMaxSize()
@@ -338,8 +372,8 @@ class MainActivity : ComponentActivity() {
 
                         ModalNavigationDrawer(
                             drawerState = drawerState,
-                            scrimColor = androidx.compose.ui.graphics.Color(0x4D0F172A),
-                            gesturesEnabled = currentPage == 0 || drawerState.isOpen,
+                            scrimColor = liquidGlassScrimColor(),
+                            gesturesEnabled = (currentPage == 0 && !sheetPortal.isOpen) || drawerState.isOpen,
                             drawerContent = {
                                 AntigravitySidebarDrawer(
                                     state = state,
@@ -357,6 +391,12 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onSearchQueryChange = { vm.updateSearchQuery(it) },
                                     onClearSearch = { vm.clearSearch() },
+                                    onRefreshSidebar = {
+                                        vm.refreshConversations()
+                                        vm.refreshProjects()
+                                        vm.refreshServerInfoNow()
+                                        vm.showToast("已刷新对话列表")
+                                    },
                                     onDeleteConversation = { convId ->
                                         vm.deleteConversation(convId)
                                     },
@@ -377,6 +417,7 @@ class MainActivity : ComponentActivity() {
                                         currentPage = 3
                                         vm.refreshAccounts()
                                         vm.refreshSyncStatus()
+                                        vm.refreshServerCacheStats()
                                         vm.ensureUsageLoaded()
                                         scope.launch { drawerState.close() }
                                     },
@@ -387,12 +428,22 @@ class MainActivity : ComponentActivity() {
                                         scope.launch { drawerState.close() }
                                         showUsageSheet = true
                                         vm.ensureUsageLoaded()
+                                        vm.refreshServerInfoNow()
                                     }
                                 )
                             }
                         ) {
-                            // Zero full-screen blur during drawer swipe -> silky locked 120Hz!
-                            Box(modifier = Modifier.fillMaxSize()) {
+                            // ONE single Gaussian blur for the ENTIRE app: shared by Left Drawer, ALL Bottom Sheets, and Viewers!
+                            val blurMainBackdrop = drawerState.targetValue == DrawerValue.Open ||
+                                sheetPortal.isOpen ||
+                                state.viewingFilePath != null ||
+                                state.viewingVcd != null ||
+                                state.mediaPreviewTarget != null
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .liquidBackdropBlur(active = blurMainBackdrop, radius = 14.dp)
+                            ) {
                                 AnimatedContent(
                                     targetState = currentPage,
                                     transitionSpec = {
@@ -418,12 +469,32 @@ class MainActivity : ComponentActivity() {
                                             onOpenDrawer = {
                                                 scope.launch { drawerState.open() }
                                                 vm.refreshConversationsIfStale()
+                                                vm.refreshServerInfoIfStale(30_000L)
                                             },
                                             onSendPrompt = { vm.sendPrompt(it) },
+                                            onEnqueuePrompt = { vm.enqueuePrompt(it) },
+                                            onRemoveQueuedPrompt = { vm.removeQueuedPrompt(it) },
+                                            onSendQueuedNow = { vm.sendQueuedNow(it) },
+                                            onRunNextQueued = { vm.runNextQueuedPrompt() },
+                                            onClearQueuedPrompts = { vm.clearQueuedPrompts() },
+                                            onExecuteApprovedPlan = { vm.executeApprovedPlan() },
+                                            onRequestPlanRevision = { vm.requestPlanRevision() },
+                                            onSummarizeAndStartFresh = { vm.summarizeAndStartNewConversation() },
+                                            onDismissCompactBanner = { vm.dismissCompactBanner() },
+                                            onRestoreCheckpoint = { msg -> vm.restoreCheckpoint(msg) },
+                                            onApprovePermissionOption = { optId -> vm.approvePermissionOption(optId) },
+                                            onDenyPermission = { vm.dismissPendingPermission() },
+                                            onSubmitElicitation = { answers -> vm.submitElicitation(answers) },
+                                            onDismissElicitation = { decline -> vm.dismissElicitation(decline) },
+                                            onSubmitLocalChoice = { reply, reqId -> vm.submitLocalChoicePrompt(reply, reqId) },
+                                            onDismissLocalChoice = { reqId -> vm.dismissLocalChoicePrompt(reqId) },
+                                            onRefreshModels = { vm.refreshModels() },
+                                            onInputTextChange = { vm.updateComposerDraft(it) },
                                             onCancelRun = { vm.cancelActiveRun() },
                                             onNewConversation = { vm.startNewConversation() },
                                             onSelectConversation = { vm.resumeConversation(it) },
                                             onForkConversation = { title -> vm.forkCurrentConversation(title) },
+                                            onForkStandaloneConversation = { upToId, title -> vm.forkAsStandaloneConversation(upToId, title) },
                                             onMergeBranchToParent = { vm.mergeCurrentBranchIntoParent() },
                                             onModeChange = { vm.setAgentMode(it) },
                                             onModelChange = { id, display -> vm.setSelectedModel(id, display) },
@@ -450,14 +521,18 @@ class MainActivity : ComponentActivity() {
                                             isRecordingVoice = isRecordingVoice,
                                             recordingSeconds = recordingSeconds,
                                             onStartVoiceRecord = {
-                                                val granted = ContextCompat.checkSelfPermission(
-                                                    this@MainActivity,
-                                                    Manifest.permission.RECORD_AUDIO
-                                                ) == PackageManager.PERMISSION_GRANTED
-                                                if (granted) {
-                                                    beginVoiceRecording()
+                                                if (isRecordingVoice) {
+                                                    vm.showToast("正在录音中，请先点击「完成」保存当前语音")
                                                 } else {
-                                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                                    val granted = ContextCompat.checkSelfPermission(
+                                                        this@MainActivity,
+                                                        Manifest.permission.RECORD_AUDIO
+                                                    ) == PackageManager.PERMISSION_GRANTED
+                                                    if (granted) {
+                                                        beginVoiceRecording()
+                                                    } else {
+                                                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                                    }
                                                 }
                                             },
                                             onStopVoiceRecord = {
@@ -487,8 +562,11 @@ class MainActivity : ComponentActivity() {
                                                 }
                                             },
                                             onOpenFilePath = { path -> vm.openFileFromChat(path) },
+                                            onPreviewPendingAttachment = { att -> vm.previewPendingAttachment(att) },
+                                            onOpenMessageAttachment = { att -> vm.openMessageAttachment(att) },
                                             onRegenerateMessage = { msg -> vm.regenerateAssistantMessage(msg) },
-                                            onClearAttachment = { vm.clearPendingAttachment() },
+                                            onRemoveAttachment = { id -> vm.removePendingAttachment(id) },
+                                            onClearAttachments = { vm.clearPendingAttachments() },
                                             onAddSlashPrompt = { cmd, lbl, body -> vm.addCustomSlashPrompt(cmd, lbl, body) },
                                             onDeleteSlashPrompt = { id -> vm.deleteCustomSlashPrompt(id) },
                                             onConsumePromptDraft = { vm.consumePendingPromptDraft() },
@@ -506,7 +584,9 @@ class MainActivity : ComponentActivity() {
                                             onCreateProject = { name, initGit -> vm.createProject(name, initGit) },
                                             onCloneProject = { url, name -> vm.cloneProject(url, name) },
                                             onGitPull = { vm.gitPull() },
-                                            onGitPush = { msg -> vm.gitPush(msg) },
+                                            onOpenPushDialog = { vm.openGitPushDialog() },
+                                            onClosePushDialog = { vm.closeGitPushDialog() },
+                                            onGitPush = { msg, files -> vm.gitPush(msg, selectedFiles = files) },
                                             onOpenDiff = { vm.openDiffViewer() },
                                             onCloseDiff = { vm.closeDiffViewer() },
                                             onLoadFiles = { dir -> vm.loadProjectFiles(dir) },
@@ -556,6 +636,7 @@ class MainActivity : ComponentActivity() {
                                             onRefreshAll = {
                                                 vm.refreshAccounts()
                                                 vm.refreshSyncStatus()
+                                                vm.refreshServerCacheStats()
                                                 vm.refreshUsage(forceRefresh = true)
                                             },
                                             onUpdateTheme = { transform -> vm.updateThemeConfig(transform) },
@@ -568,6 +649,8 @@ class MainActivity : ComponentActivity() {
                                             onDismissLoginChallenge = { vm.dismissLoginChallenge() },
                                             onDeleteAccount = { id -> vm.deleteAccount(id) },
                                             onTriggerManualSync = { vm.triggerManualSyncExport() },
+                                            onRefreshServerCache = { vm.refreshServerCacheStats() },
+                                            onCleanServerCache = { days -> vm.cleanServerCache(days) },
                                             onToggleBlockGitPush = { blocked -> vm.setBlockPhoneGitPush(blocked) },
                                             onModeChange = { mode -> vm.setAgentMode(mode) },
                                             onOpenServersPage = {
@@ -589,26 +672,37 @@ class MainActivity : ComponentActivity() {
                             }
                         }
 
-                        if (showUsageSheet) {
-                            ModalBottomSheet(
-                                onDismissRequest = { showUsageSheet = false },
-                                containerColor = SurfaceWhite,
-                                shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+                        LiquidBottomSheet(
+                            visible = showUsageSheet,
+                            onDismissRequest = { showUsageSheet = false }
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(horizontal = 18.dp)
+                                    .padding(bottom = 26.dp),
+                                verticalArrangement = Arrangement.spacedBy(14.dp)
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 18.dp)
-                                        .padding(bottom = 30.dp)
-                                ) {
-                                    UsageQuotaPanel(
-                                        usage = state.usageInfo,
-                                        isLoading = state.isLoadingUsage,
-                                        onRefresh = { vm.refreshUsage(forceRefresh = true) }
-                                    )
-                                }
+                                ServerResourceOverviewCard(
+                                    serverName = state.activeServer?.name ?: "当前节点",
+                                    info = state.serverInfo,
+                                    isRefreshing = state.isRefreshingServerInfo || state.isCheckingServer,
+                                    onRefresh = { vm.refreshServerInfoNow() }
+                                )
+                                UsageQuotaPanel(
+                                    usage = state.usageInfo,
+                                    isLoading = state.isLoadingUsage,
+                                    onRefresh = {
+                                        vm.refreshUsage(forceRefresh = true)
+                                        vm.refreshServerInfoNow()
+                                    }
+                                )
                             }
                         }
+
+                        // Single unified in-window host for ALL Liquid Glass bottom sheets (same Window as Drawer!)
+                        LiquidSheetPortalHost(portal = sheetPortal)
 
                         // Global File Syntax Viewer / Inline Cloud Editor & 120Hz VCD Waveform Overlays
                         // Shared seamlessly across BOTH ChatScreen (clickable inline file paths!) and ProjectsScreen!
@@ -621,6 +715,15 @@ class MainActivity : ComponentActivity() {
                                 vm.setPromptDraft(prompt)
                                 currentPage = 0
                             }
+                        )
+
+                        // Global Native Media Previewer (Zoomable Image Viewer + Audio Player + Remote Download Spinner)
+                        GlobalMediaPreviewOverlays(
+                            previewTarget = state.mediaPreviewTarget,
+                            downloadingFileName = state.downloadingFileName,
+                            onDismissPreview = { vm.closeMediaPreview() },
+                            onOpenExternal = { file -> vm.openCachedFileExternal(file) },
+                            onShareFile = { file -> vm.shareCachedFile(file) }
                         )
                     }
                 }
@@ -654,6 +757,7 @@ private fun AntigravitySidebarDrawer(
     onSelectConversation: (ConversationItem) -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onClearSearch: () -> Unit,
+    onRefreshSidebar: () -> Unit = {},
     onDeleteConversation: (String) -> Unit,
     onClearAllConversations: () -> Unit,
     onOpenProjectsPage: () -> Unit,
@@ -722,12 +826,35 @@ private fun AntigravitySidebarDrawer(
         }
     }
 
+    LaunchedEffect(
+        state.activeProject,
+        state.activeParentConversationId,
+        state.activeConversationId,
+        state.conversations
+    ) {
+        if (state.activeProject.isNotBlank()) {
+            expandedProjects[state.activeProject] = true
+        }
+        val parentId = state.activeParentConversationId.trim()
+        if (parentId.isNotBlank()) {
+            expandedBranchParents[parentId] = true
+            val parentProj = state.conversations
+                .firstOrNull { it.conversationId == parentId }
+                ?.project
+                ?.trim()
+                .orEmpty()
+            if (parentProj.isNotBlank() && parentProj != "(workspace)") {
+                expandedProjects[parentProj] = true
+            }
+        }
+    }
+
     ModalDrawerSheet(
         modifier = Modifier
             .width(314.dp)
             .fillMaxHeight(),
         drawerShape = RoundedCornerShape(topEnd = 28.dp, bottomEnd = 28.dp),
-        drawerContainerColor = LocalAppPalette.current.drawerBg
+        drawerContainerColor = liquidGlassSheetColor()
     ) {
         Column(
             modifier = Modifier
@@ -766,7 +893,21 @@ private fun AntigravitySidebarDrawer(
                     }
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    IconButton(
+                        onClick = onRefreshSidebar,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.Refresh,
+                            contentDescription = "刷新对话列表",
+                            tint = TextPrimary.copy(alpha = 0.74f),
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+
                     // Expandable Global Search Toggle (saves 54dp of permanent clutter!)
                     val searchActive = showSearchBar || state.searchQuery.isNotBlank()
                     IconButton(
@@ -1000,7 +1141,9 @@ private fun AntigravitySidebarDrawer(
                                                 text = hit.conversation.project,
                                                 fontSize = 10.sp,
                                                 color = PrimaryBlue,
-                                                fontWeight = FontWeight.Medium
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                softWrap = false
                                             )
                                         }
                                     }
@@ -1101,14 +1244,17 @@ private fun AntigravitySidebarDrawer(
                                         fontWeight = FontWeight.Medium,
                                         color = TextPrimary,
                                         maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
                                     )
                                     if (group.conversations.isNotEmpty() && !isExpanded) {
                                         Spacer(Modifier.width(6.dp))
                                         Text(
                                             text = "${group.conversations.size}",
                                             fontSize = 11.sp,
-                                            color = TextTertiary
+                                            color = TextTertiary,
+                                            maxLines = 1,
+                                            softWrap = false
                                         )
                                     }
                                 }
@@ -1658,11 +1804,23 @@ private fun DesktopStyleConversationRow(
                         .clickable { onRequestDelete() }
                 )
             } else {
-                Text(
-                    text = formatRelativeTime(conv.updatedAt),
-                    fontSize = 11.sp,
-                    color = TextTertiary
-                )
+                val isDesktopSource = conv.source.equals("desktop", ignoreCase = true)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isDesktopSource) AppIcons.Monitor else AppIcons.Smartphone,
+                        contentDescription = if (isDesktopSource) "电脑端对话" else "手机端对话",
+                        tint = if (isActive) PrimaryBlue.copy(alpha = 0.82f) else TextTertiary.copy(alpha = 0.72f),
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Text(
+                        text = formatRelativeTime(conv.updatedAt),
+                        fontSize = 11.sp,
+                        color = TextTertiary
+                    )
+                }
             }
         }
     }

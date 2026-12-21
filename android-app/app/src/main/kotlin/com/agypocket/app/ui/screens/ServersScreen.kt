@@ -535,11 +535,11 @@ fun ServersScreen(
                                                 .clickable {
                                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                                     cm.setPrimaryClip(ClipData.newPlainText("Termux Deploy", termuxCmd))
-                                                    onCopyToast("已复制 Termux 一键部署命令，去 Termux 粘贴执行即可")
+                                                    onCopyToast("已复制一键部署/更新命令，去 Termux 粘贴回车即可自动更新并重启")
                                                 }
                                         ) {
                                             Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 8.dp)) {
-                                                Text("复制部署命令", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = PrimaryBlue)
+                                                Text("复制部署/更新命令", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = PrimaryBlue)
                                             }
                                         }
                                         Surface(
@@ -721,11 +721,11 @@ fun ServersScreen(
                             }
                         }
                     }
-                    if (!tlsProbeMsg.isNullOrBlank()) {
+                    tlsProbeMsg?.takeIf { it.isNotBlank() }?.let { probeText ->
                         Text(
-                            text = tlsProbeMsg!!,
+                            text = probeText,
                             fontSize = 11.sp,
-                            color = if (tlsProbeMsg!!.startsWith("提取失败")) ErrorRed else SuccessGreen
+                            color = if (probeText.startsWith("提取失败")) ErrorRed else SuccessGreen
                         )
                     }
                     OutlinedTextField(

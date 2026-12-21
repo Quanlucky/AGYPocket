@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -84,6 +86,7 @@ import com.agypocket.app.ui.theme.DiffAddText
 import com.agypocket.app.ui.theme.DiffDelBg
 import com.agypocket.app.ui.theme.DiffDelText
 import com.agypocket.app.ui.theme.ErrorRed
+import com.agypocket.app.ui.theme.ErrorRedSoft
 import com.agypocket.app.ui.theme.LiquidGlassSurface
 import com.agypocket.app.ui.theme.PrimaryBlue
 import com.agypocket.app.ui.theme.PrimaryBlueBorder
@@ -107,7 +110,9 @@ fun ProjectsScreen(
     onCreateProject: (String, Boolean) -> Unit,
     onCloneProject: (String, String) -> Unit,
     onGitPull: () -> Unit,
-    onGitPush: (String) -> Unit,
+    onOpenPushDialog: () -> Unit = {},
+    onClosePushDialog: () -> Unit = {},
+    onGitPush: (String, List<String>?) -> Unit,
     onOpenDiff: () -> Unit,
     onCloseDiff: () -> Unit,
     onLoadFiles: (String) -> Unit,
@@ -135,7 +140,6 @@ fun ProjectsScreen(
     val view = LocalView.current
     var showCreateDialog by remember { mutableStateOf(false) }
     var showCloneDialog by remember { mutableStateOf(false) }
-    var showPushDialog by remember { mutableStateOf(false) }
     var showFilesDialog by remember { mutableStateOf(false) }
     var showExecDialog by remember { mutableStateOf(false) }
     var showBranchesDialog by remember { mutableStateOf(false) }
@@ -345,22 +349,23 @@ fun ProjectsScreen(
                             contentPadding = PaddingValues(vertical = 8.dp)
                         ) { Text("Pull", fontSize = 12.sp, color = TextPrimary, fontWeight = FontWeight.Medium) }
 
+                        val pushLocked = state.blockPhoneGitPush || (state.serverInfo.online && !state.serverInfo.allowGitPush)
                         Button(
                             onClick = {
                                 if (state.blockPhoneGitPush) {
                                     onBlockedPushNotice()
                                 } else {
-                                    showPushDialog = true
+                                    onOpenPushDialog()
                                 }
                             },
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(50),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (state.blockPhoneGitPush) SurfaceMuted else SuccessGreen
+                                containerColor = if (pushLocked) SurfaceMuted else SuccessGreen
                             ),
                             contentPadding = PaddingValues(vertical = 8.dp)
                         ) {
-                            if (state.blockPhoneGitPush) {
+                            if (pushLocked) {
                                 Icon(
                                     AppIcons.ShieldLock,
                                     contentDescription = null,
@@ -370,9 +375,13 @@ fun ProjectsScreen(
                                 Spacer(Modifier.width(4.dp))
                             }
                             Text(
-                                text = "Push",
+                                text = when {
+                                    state.isLoadingPushChanges -> "读取中"
+                                    state.serverInfo.online && !state.serverInfo.allowGitPush && !state.blockPhoneGitPush -> "Push(锁)"
+                                    else -> "Push"
+                                },
                                 fontSize = 12.sp,
-                                color = if (state.blockPhoneGitPush) TextSecondary else SurfaceWhite,
+                                color = if (pushLocked) TextSecondary else SurfaceWhite,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
@@ -560,15 +569,43 @@ fun ProjectsScreen(
         )
     }
 
-    if (showPushDialog) {
-        var commitMsg by remember { mutableStateOf("update via AGY Pocket") }
+    val pushPreview = state.pendingPushChanges
+    if (pushPreview != null) {
+        var commitMsg by remember(pushPreview) { mutableStateOf("update via AGY Pocket") }
+        var selectedPaths by remember(pushPreview) {
+            mutableStateOf(
+                pushPreview.files.filter { it.selectedDefault }.map { it.path }.toSet()
+            )
+        }
+        val canConfirmPush = pushPreview.allowGitPush && (pushPreview.files.isEmpty() || selectedPaths.isNotEmpty())
         AlertDialog(
-            onDismissRequest = { showPushDialog = false },
+            onDismissRequest = onClosePushDialog,
             containerColor = SurfaceWhite,
             shape = RoundedCornerShape(24.dp),
-            title = { Text("提交并推送到远端", fontWeight = FontWeight.Bold) },
+            title = {
+                Text(
+                    text = if (pushPreview.branch.isNotBlank()) "提交并推送 (${pushPreview.branch})" else "提交并推送到远端",
+                    fontWeight = FontWeight.Bold
+                )
+            },
             text = {
-                Column {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!pushPreview.allowGitPush) {
+                        Surface(
+                            color = ErrorRedSoft,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "服务端已开启 Git Push 安全锁。如需允许手机端推送，请在服务端 config.json 设置 \"allow_git_push\": true（或启动参数加 --allow-git-push）后重启网关。",
+                                fontSize = 12.sp,
+                                color = ErrorRed,
+                                lineHeight = 17.sp,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+
                     OutlinedTextField(
                         value = commitMsg,
                         onValueChange = { commitMsg = it },
@@ -576,20 +613,119 @@ fun ProjectsScreen(
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Spacer(Modifier.height(6.dp))
-                    Text("自动执行 git add -A、git commit 与 git push。", fontSize = 12.sp, color = TextSecondary)
+
+                    if (pushPreview.files.isEmpty()) {
+                        Text(
+                            text = "工作区无新改动文件；确认后会尝试直接推送本地已提交的 Commit。",
+                            fontSize = 12.sp,
+                            color = TextSecondary
+                        )
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "待提交文件 (${selectedPaths.size}/${pushPreview.files.size})",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextSecondary
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text(
+                                    text = "默认勾选",
+                                    fontSize = 11.5.sp,
+                                    color = PrimaryBlue,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.clickable {
+                                        selectedPaths = pushPreview.files.filter { !it.ignoredSyncFile }.map { it.path }.toSet()
+                                    }
+                                )
+                                Text(
+                                    text = "全不选",
+                                    fontSize = 11.5.sp,
+                                    color = TextSecondary,
+                                    modifier = Modifier.clickable { selectedPaths = emptySet() }
+                                )
+                            }
+                        }
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 220.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            pushPreview.files.forEach { file ->
+                                val checked = file.path in selectedPaths
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable {
+                                            selectedPaths = if (checked) selectedPaths - file.path else selectedPaths + file.path
+                                        }
+                                        .padding(vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Checkbox(
+                                        checked = checked,
+                                        onCheckedChange = { isOn ->
+                                            selectedPaths = if (isOn) selectedPaths + file.path else selectedPaths - file.path
+                                        },
+                                        modifier = Modifier.size(32.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Surface(
+                                        color = if (file.ignoredSyncFile) ErrorRedSoft else PrimaryBlueSoft,
+                                        shape = RoundedCornerShape(6.dp)
+                                    ) {
+                                        Text(
+                                            text = file.status,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (file.ignoredSyncFile) ErrorRed else PrimaryBlue,
+                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                    Spacer(Modifier.width(6.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = file.path,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.5.sp,
+                                            color = if (file.ignoredSyncFile) TextTertiary else TextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (file.ignoredSyncFile) {
+                                            Text(
+                                                text = "同步/临时文件（默认排除）",
+                                                fontSize = 10.sp,
+                                                color = WarningAmber
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
                 TextButton(
+                    enabled = canConfirmPush,
                     onClick = {
-                        onGitPush(commitMsg)
-                        showPushDialog = false
+                        val filesArg = if (pushPreview.files.isEmpty()) null else selectedPaths.toList()
+                        onGitPush(commitMsg, filesArg)
                     }
-                ) { Text("确认推送") }
+                ) { Text(if (pushPreview.allowGitPush) "确认推送" else "已锁定") }
             },
             dismissButton = {
-                TextButton(onClick = { showPushDialog = false }) { Text("取消") }
+                TextButton(onClick = onClosePushDialog) { Text("取消") }
             }
         )
     }
@@ -781,7 +917,11 @@ fun ProjectsScreen(
                                                     )
                                                 }
                                             } else {
-                                                val sz = if (entry.size < 1024) "${entry.size}B" else "${entry.size / 1024}KB"
+                                                val sz = when {
+                                                    entry.size < 1024L -> "${entry.size}B"
+                                                    entry.size < 1024L * 1024L -> "${entry.size / 1024L}KB"
+                                                    else -> String.format(java.util.Locale.US, "%.1fMB", entry.size / (1024.0 * 1024.0))
+                                                }
                                                 Text(sz, fontSize = 11.sp, color = TextTertiary)
                                             }
                                         }
@@ -818,7 +958,10 @@ fun ProjectsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
                         Icon(AppIcons.Terminal, contentDescription = null, tint = PrimaryBlue, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(7.dp))
                         Text("实时终端 · ${state.activeProject}", fontWeight = FontWeight.Bold, fontSize = 15.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1213,7 +1356,7 @@ fun ProjectFileAndVcdOverlays(
             lower.endsWith(".md") || lower.endsWith(".markdown")
         }
         var renderMdPreview by remember(state.viewingFilePath) { mutableStateOf(isMarkdownFile) }
-        var isEditingFile by remember(state.viewingFilePath) { mutableStateOf(false) }
+        var isEditingFile by remember(state.viewingFilePath, state.viewingFileEditable) { mutableStateOf(false) }
         var editDraft by remember(state.viewingFilePath, state.viewingFileContent) { mutableStateOf(state.viewingFileContent) }
 
         AlertDialog(
@@ -1253,36 +1396,51 @@ fun ProjectFileAndVcdOverlays(
                                 )
                             }
                         }
-                        Surface(
-                            color = if (isEditingFile) SuccessGreenSoft else SurfaceMuted,
-                            shape = RoundedCornerShape(50),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .clickable {
-                                    AppHaptics.tick(view)
-                                    if (isEditingFile) {
-                                        isEditingFile = false
-                                        editDraft = state.viewingFileContent
-                                    } else {
-                                        editDraft = state.viewingFileContent
-                                        isEditingFile = true
+                        if (state.viewingFileEditable) {
+                            Surface(
+                                color = if (isEditingFile) SuccessGreenSoft else SurfaceMuted,
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable {
+                                        AppHaptics.tick(view)
+                                        if (isEditingFile) {
+                                            isEditingFile = false
+                                            editDraft = state.viewingFileContent
+                                        } else {
+                                            editDraft = state.viewingFileContent
+                                            isEditingFile = true
+                                        }
                                     }
-                                }
-                        ) {
-                            Text(
-                                text = if (isEditingFile) "只读" else "编辑",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (isEditingFile) SuccessGreen else TextPrimary,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
-                            )
+                            ) {
+                                Text(
+                                    text = if (isEditingFile) "只读" else "编辑",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isEditingFile) SuccessGreen else TextPrimary,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                                )
+                            }
+                        } else {
+                            Surface(
+                                color = SurfaceMuted,
+                                shape = RoundedCornerShape(50)
+                            ) {
+                                Text(
+                                    text = "只读预览",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = TextTertiary,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
                         }
                     }
                 }
             },
             text = {
                 when {
-                    isEditingFile -> {
+                    isEditingFile && state.viewingFileEditable -> {
                         Box(
                             modifier = Modifier
                                 .height(410.dp)
@@ -1337,7 +1495,7 @@ fun ProjectFileAndVcdOverlays(
                 }
             },
             confirmButton = {
-                if (isEditingFile) {
+                if (isEditingFile && state.viewingFileEditable) {
                     TextButton(
                         enabled = !state.isSavingFile,
                         onClick = {
@@ -1351,7 +1509,7 @@ fun ProjectFileAndVcdOverlays(
                 }
             },
             dismissButton = {
-                if (isEditingFile) {
+                if (isEditingFile && state.viewingFileEditable) {
                     TextButton(onClick = {
                         isEditingFile = false
                         editDraft = state.viewingFileContent
@@ -1361,8 +1519,18 @@ fun ProjectFileAndVcdOverlays(
                         onClick = {
                             AppHaptics.confirm(view)
                             val fp = state.viewingFilePath
+                            val targetProj = when {
+                                state.viewingFileProject.isNotBlank() -> state.viewingFileProject
+                                state.viewingFileEditable && state.activeProject.isNotBlank() -> state.activeProject
+                                else -> ""
+                            }
                             onCloseFile()
-                            onAskAiPrompt("请帮我分析项目 `${state.activeProject}` 中的文件 `$fp`，梳理核心逻辑并检查潜在问题：")
+                            val askPrompt = if (targetProj.isNotBlank()) {
+                                "请帮我分析项目 `$targetProj` 中的文件 `$fp`，梳理核心逻辑并检查潜在问题："
+                            } else {
+                                "请帮我分析文件 `$fp`，梳理核心逻辑并检查潜在问题："
+                            }
+                            onAskAiPrompt(askPrompt)
                         }
                     ) { Text("问 AI 此文件", color = PrimaryBlue, fontWeight = FontWeight.SemiBold) }
                 }

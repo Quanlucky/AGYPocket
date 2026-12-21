@@ -62,11 +62,15 @@ object ShareExporter {
             val textWidth = (width - (outerPad + cardPadH) * 2).toInt()
 
             // Clean up raw markdown tokens slightly for crisp card readability
-            val cleanBody = content
+            val normalizedBody = content
                 .replace(Regex("```[a-zA-Z0-9_-]*\\n"), "\n")
                 .replace("```", "")
                 .replace(Regex("\\*\\*([^*]+)\\*\\*"), "$1")
-                .take(4800)
+            val cleanBody = if (normalizedBody.length > 4800) {
+                normalizedBody.take(4800) + "\n\n…（回复较长，长图已截断；完整内容请使用「导出 .md 文档」）"
+            } else {
+                normalizedBody
+            }
 
             val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.parseColor("#0F172A")

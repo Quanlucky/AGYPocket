@@ -497,6 +497,54 @@ object AppIcons {
         }
     }
 
+    /** Minimalist monochrome desktop monitor icon (Lucide / SF Symbols style) */
+    val Monitor: ImageVector by lazy {
+        icon("Monitor") {
+            path(
+                stroke = stroke, strokeLineWidth = 1.75f,
+                strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4.5f, 4f)
+                horizontalLineTo(19.5f)
+                curveTo(20.6f, 4f, 21.5f, 4.9f, 21.5f, 6f)
+                verticalLineTo(14.5f)
+                curveTo(21.5f, 15.6f, 20.6f, 16.5f, 19.5f, 16.5f)
+                horizontalLineTo(4.5f)
+                curveTo(3.4f, 16.5f, 2.5f, 15.6f, 2.5f, 14.5f)
+                verticalLineTo(6f)
+                curveTo(2.5f, 4.9f, 3.4f, 4f, 4.5f, 4f)
+                close()
+                moveTo(12f, 16.5f)
+                verticalLineTo(20f)
+                moveTo(8f, 20f)
+                horizontalLineTo(16f)
+            }
+        }
+    }
+
+    /** Minimalist monochrome smartphone icon (Lucide / SF Symbols style) */
+    val Smartphone: ImageVector by lazy {
+        icon("Smartphone") {
+            path(
+                stroke = stroke, strokeLineWidth = 1.75f,
+                strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(8.5f, 3f)
+                horizontalLineTo(15.5f)
+                curveTo(16.75f, 3f, 17.75f, 4f, 17.75f, 5.25f)
+                verticalLineTo(18.75f)
+                curveTo(17.75f, 20f, 16.75f, 21f, 15.5f, 21f)
+                horizontalLineTo(8.5f)
+                curveTo(7.25f, 21f, 6.25f, 20f, 6.25f, 18.75f)
+                verticalLineTo(5.25f)
+                curveTo(6.25f, 4f, 7.25f, 3f, 8.5f, 3f)
+                close()
+                moveTo(11.3f, 17.75f)
+                horizontalLineTo(12.7f)
+            }
+        }
+    }
+
     /** Classic crisp monochrome Settings Gear (Lucide / Material / Gemini style, centered at 12,12) */
     val SettingsGear: ImageVector by lazy {
         icon("SettingsGear") {

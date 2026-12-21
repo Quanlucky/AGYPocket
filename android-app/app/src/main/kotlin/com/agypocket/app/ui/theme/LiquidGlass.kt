@@ -1,24 +1,63 @@
 package com.agypocket.app.ui.theme
 
+import android.os.Build
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 
 data class LiquidThemeConfig(
     val presetId: String = "ice_mist",
@@ -246,6 +285,235 @@ fun liquidGlassCardColor(alphaMultiplier: Float = 1f): Color {
     val cfg = LocalLiquidTheme.current
     val base = if (LocalAppPalette.current.isDark) Color(0xFF152036) else Color.White
     return base.copy(alpha = (cfg.glassAlpha * alphaMultiplier).coerceIn(0.38f, 0.96f))
+}
+
+/**
+ * Unified frosted Liquid Glass surface color for ALL ModalBottomSheets & Sidebar Drawer,
+ * matching the exact translucency of the sidebar drawer over real GPU Gaussian Blur.
+ */
+@Composable
+fun liquidGlassSheetColor(alphaBoost: Float = 0f): Color {
+    val cfg = LocalLiquidTheme.current
+    val isDark = LocalAppPalette.current.isDark
+    val base = if (isDark) Color(0xFF141E33) else Color(0xFFFDFEFF)
+    val alpha = (cfg.glassAlpha * 0.96f + alphaBoost).coerceIn(0.55f, 0.88f)
+    return base.copy(alpha = alpha)
+}
+
+@Composable
+fun liquidGlassTileColor(selected: Boolean = false): Color {
+    val palette = LocalAppPalette.current
+    return if (selected) {
+        palette.primaryBlueSoft.copy(alpha = if (palette.isDark) 0.68f else 0.68f)
+    } else {
+        (if (palette.isDark) Color(0xFF1E293B) else Color.White).copy(alpha = if (palette.isDark) 0.45f else 0.50f)
+    }
+}
+
+@Composable
+fun liquidGlassScrimColor(): Color {
+    return if (LocalAppPalette.current.isDark) {
+        Color(0x47020617)
+    } else {
+        Color(0x290F172A)
+    }
+}
+
+/**
+ * Single unified hardware GPU Gaussian blur modifier (Android 12+ RenderEffect) used once at the root
+ * container in MainActivity — shared identically by BOTH the left Sidebar Drawer and ALL Bottom Sheets
+ * inside the exact same window (zero Dialog window IPC lag, zero stale RenderNode frames!).
+ */
+@Composable
+fun Modifier.liquidBackdropBlur(
+    active: Boolean,
+    radius: Dp = 14.dp
+): Modifier {
+    val density = LocalDensity.current
+    val radiusPx = with(density) { radius.toPx() }
+    val blurEffect = remember(active, radiusPx) {
+        if (active && radiusPx > 0f && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            BlurEffect(
+                radiusX = radiusPx,
+                radiusY = radiusPx,
+                edgeTreatment = TileMode.Clamp
+            )
+        } else {
+            null
+        }
+    }
+    return this.graphicsLayer {
+        renderEffect = blurEffect
+    }
+}
+
+/**
+ * In-window Liquid Glass Bottom Sheet portal state.
+ * Because every bottom sheet renders inside the EXACT SAME Activity window as ModalNavigationDrawer,
+ * tapping scrim / swiping down / pressing Back dismisses both sheet and backdrop Gaussian blur on Frame 0!
+ */
+class LiquidSheetPortalState {
+    internal class Entry(
+        val id: Any,
+        val onDismissState: State<() -> Unit>,
+        val contentState: State<@Composable ColumnScope.() -> Unit>
+    )
+
+    internal var activeEntry by mutableStateOf<Entry?>(null)
+    val isOpen: Boolean get() = activeEntry != null
+
+    fun dismissCurrent() {
+        val entry = activeEntry ?: return
+        activeEntry = null
+        entry.onDismissState.value.invoke()
+    }
+}
+
+val LocalLiquidSheetPortal = compositionLocalOf<LiquidSheetPortalState?> { null }
+
+@Composable
+fun LiquidBottomSheet(
+    visible: Boolean,
+    onDismissRequest: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val portal = LocalLiquidSheetPortal.current ?: return
+    val entryId = remember { Any() }
+    val latestDismiss = rememberUpdatedState(onDismissRequest)
+    val latestContent = rememberUpdatedState(content)
+
+    DisposableEffect(portal, visible) {
+        if (visible) {
+            portal.activeEntry = LiquidSheetPortalState.Entry(
+                id = entryId,
+                onDismissState = latestDismiss,
+                contentState = latestContent
+            )
+        } else if (portal.activeEntry?.id === entryId) {
+            portal.activeEntry = null
+        }
+        onDispose {
+            if (portal.activeEntry?.id === entryId) {
+                portal.activeEntry = null
+            }
+        }
+    }
+}
+
+@Composable
+fun LiquidSheetPortalHost(
+    portal: LiquidSheetPortalState,
+    modifier: Modifier = Modifier
+) {
+    val current = portal.activeEntry
+    var lastRendered by remember { mutableStateOf<LiquidSheetPortalState.Entry?>(null) }
+    if (current != null) {
+        lastRendered = current
+    }
+    val visible = current != null
+
+    BackHandler(enabled = visible) {
+        portal.dismissCurrent()
+    }
+
+    var dragOffsetPx by remember(current?.id) { mutableFloatStateOf(0f) }
+    val density = LocalDensity.current
+    val dismissThresholdPx = with(density) { 72.dp.toPx() }
+    val maxSheetHeightDp = (LocalConfiguration.current.screenHeightDp * 0.84f).dp
+    val sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    val isDark = LocalAppPalette.current.isDark
+    val rimBorder = remember(isDark) {
+        if (isDark) {
+            Brush.verticalGradient(
+                listOf(Color.White.copy(alpha = 0.16f), Color.White.copy(alpha = 0.04f))
+            )
+        } else {
+            Brush.verticalGradient(
+                listOf(Color.White.copy(alpha = 0.92f), Color(0xFFCBD5E1).copy(alpha = 0.35f))
+            )
+        }
+    }
+
+    Box(modifier = modifier.fillMaxSize()) {
+        // Scrim: synchronous Frame-0 dismiss on tap (same window as main content!)
+        AnimatedVisibility(
+            visible = visible,
+            enter = fadeIn(tween(170)),
+            exit = fadeOut(tween(140)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(liquidGlassScrimColor())
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {
+                        portal.dismissCurrent()
+                    }
+            )
+        }
+
+        // Frosted Glass Sheet sliding from bottom
+        AnimatedVisibility(
+            visible = visible,
+            enter = slideInVertically(tween(210, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(150)),
+            exit = slideOutVertically(tween(160, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(130)),
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            val entry = current ?: lastRendered
+            if (entry != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .imePadding()
+                        .heightIn(max = maxSheetHeightDp)
+                        .offset { IntOffset(0, dragOffsetPx.roundToInt().coerceAtLeast(0)) }
+                        .clip(sheetShape)
+                        .background(liquidGlassSheetColor())
+                        .border(width = 1.dp, brush = rimBorder, shape = sheetShape)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {} // Consume taps inside sheet so they don't hit scrim
+                        .navigationBarsPadding()
+                ) {
+                    // Drag handle bar with instant swipe-down to dismiss
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .pointerInput(entry.id) {
+                                detectVerticalDragGestures(
+                                    onVerticalDrag = { _, dragAmount ->
+                                        dragOffsetPx = (dragOffsetPx + dragAmount).coerceAtLeast(0f)
+                                    },
+                                    onDragEnd = {
+                                        if (dragOffsetPx > dismissThresholdPx) {
+                                            portal.dismissCurrent()
+                                        }
+                                        dragOffsetPx = 0f
+                                    },
+                                    onDragCancel = { dragOffsetPx = 0f }
+                                )
+                            }
+                            .padding(top = 10.dp, bottom = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(38.dp)
+                                .height(4.dp)
+                                .clip(CircleShape)
+                                .background(LocalAppPalette.current.textTertiary.copy(alpha = 0.45f))
+                        )
+                    }
+
+                    entry.contentState.value.invoke(this)
+                }
+            }
+        }
+    }
 }
 
 @Composable

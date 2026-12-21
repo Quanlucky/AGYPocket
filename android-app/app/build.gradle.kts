@@ -11,8 +11,8 @@ android {
     applicationId = "com.agypocket.app"
     minSdk = 26
     targetSdk = 36
-    versionCode = 20
-    versionName = "4.4"
+    versionCode = 38
+    versionName = "4.8.9"
   }
 
   flavorDimensions += "edition"
@@ -30,6 +30,14 @@ android {
       resValue("string", "app_name", "AGY Pocket")
       buildConfigField("boolean", "ENABLE_LOCAL_TERMUX", "true")
       buildConfigField("String", "EDITION_TAG", "\"\"")
+    }
+    create("beta") {
+      dimension = "edition"
+      applicationId = "com.agypocket.beta"
+      versionNameSuffix = "-beta"
+      resValue("string", "app_name", "AGY Pocket Beta")
+      buildConfigField("boolean", "ENABLE_LOCAL_TERMUX", "true")
+      buildConfigField("String", "EDITION_TAG", "\"Beta\"")
     }
   }
 

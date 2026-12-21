@@ -18,7 +18,7 @@ class AudioRecorderHelper(private val context: Context) {
     fun start(): Result<File> = runCatching {
         stopInternal(deleteFile = true)
         val dir = File(context.cacheDir, "voice_notes").apply { mkdirs() }
-        val file = File(dir, "voice_${System.currentTimeMillis() % 100000}.m4a")
+        val file = File(dir, "voice_${System.currentTimeMillis()}.m4a")
 
         val mr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             MediaRecorder(context)
@@ -68,7 +68,7 @@ class AudioRecorderHelper(private val context: Context) {
         }
         if (deleteFile) {
             runCatching { outputFile?.delete() }
-            outputFile = null
         }
+        outputFile = null
     }
 }

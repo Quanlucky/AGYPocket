@@ -65,6 +65,7 @@ class AgentRunService : Service() {
         private const val CHANNEL_DONE = "agy_done_v1"
         private const val NOTIF_ID_RUNNING = 4001
         private const val NOTIF_ID_DONE = 4002
+        private const val NOTIF_ID_ACTION_NEEDED = 4003
 
         private const val ACTION_START = "com.agypocket.action.START"
         private const val ACTION_UPDATE = "com.agypocket.action.UPDATE"
@@ -163,33 +164,55 @@ class AgentRunService : Service() {
 
         fun update(context: Context, title: String, detail: String) {
             runCatching {
-                val intent = Intent(context, AgentRunService::class.java).apply {
-                    action = ACTION_UPDATE
-                    putExtra(EXTRA_TITLE, title)
-                    putExtra(EXTRA_DETAIL, detail)
-                }
-                context.startService(intent)
+                ensureChannels(context)
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+                nm.notify(NOTIF_ID_RUNNING, buildProgressNotification(context, title, detail))
+            }
+        }
+
+        fun alertActionNeeded(context: Context, title: String, detail: String) {
+            runCatching {
+                ensureChannels(context)
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+                val notif = NotificationCompat.Builder(context, CHANNEL_DONE)
+                    .setSmallIcon(R.drawable.ic_antigravity_logo)
+                    .setContentTitle(title)
+                    .setContentText(detail)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(detail))
+                    .setAutoCancel(true)
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setDefaults(NotificationCompat.DEFAULT_ALL)
+                    .setContentIntent(mainPendingIntent(context))
+                    .build()
+                nm.notify(NOTIF_ID_ACTION_NEEDED, notif)
+            }
+        }
+
+        fun clearActionAlert(context: Context) {
+            runCatching {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+                nm.cancel(NOTIF_ID_ACTION_NEEDED)
             }
         }
 
         fun finish(context: Context, title: String, detail: String, isError: Boolean = false) {
+            clearActionAlert(context)
             runCatching {
-                val intent = Intent(context, AgentRunService::class.java).apply {
-                    action = ACTION_FINISH
-                    putExtra(EXTRA_TITLE, title)
-                    putExtra(EXTRA_DETAIL, detail)
-                    putExtra(EXTRA_IS_ERROR, isError)
-                }
-                context.startService(intent)
+                ensureChannels(context)
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.cancel(NOTIF_ID_RUNNING)
+                postCompletionNotification(context, title, detail, isError)
+                // stopService() is always permitted from background on Android 12+ (unlike startService)
+                context.stopService(Intent(context, AgentRunService::class.java))
             }
         }
 
         fun stop(context: Context) {
+            clearActionAlert(context)
             runCatching {
-                val intent = Intent(context, AgentRunService::class.java).apply {
-                    action = ACTION_STOP
-                }
-                context.startService(intent)
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.cancel(NOTIF_ID_RUNNING)
+                context.stopService(Intent(context, AgentRunService::class.java))
             }
         }
     }

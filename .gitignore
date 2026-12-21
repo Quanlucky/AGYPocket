@@ -21,6 +21,9 @@ server/tls/
 
 # Local personal sync scripts & state
 *_manual.bat
+server/sync-now-windows.ps1
+HANDOFF.md
+AGENTS.md
 .agy-sync/
 .agy-pocket/
 .DS_Store

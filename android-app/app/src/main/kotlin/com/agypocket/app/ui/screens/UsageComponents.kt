@@ -1,6 +1,8 @@
 package com.agypocket.app.ui.screens
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -9,6 +11,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -25,6 +28,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agypocket.app.model.QuotaBucket
 import com.agypocket.app.model.QuotaGroup
+import com.agypocket.app.model.ServerInfo
 import com.agypocket.app.model.UsageInfo
 import com.agypocket.app.ui.theme.AppIcons
 import com.agypocket.app.ui.theme.ErrorRed
@@ -39,6 +43,7 @@ import com.agypocket.app.ui.theme.TextTertiary
 import com.agypocket.app.ui.theme.WarningAmber
 import java.time.Duration
 import java.time.Instant
+import java.util.Locale
 
 fun formatUsageShortSummary(usage: UsageInfo): String {
     if (!usage.ok || usage.groups.isEmpty()) return ""
@@ -202,5 +207,153 @@ private fun QuotaGroupCard(group: QuotaGroup) {
                 }
             }
         }
+    }
+}
+
+@Composable
+fun ServerResourceOverviewCard(
+    serverName: String,
+    info: ServerInfo,
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    LiquidGlassSurface(
+        shape = RoundedCornerShape(20.dp),
+        alphaMultiplier = 0.96f,
+        shadowElevation = 1.dp,
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(15.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(if (info.online) SuccessGreen else ErrorRed)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Column {
+                        Text(
+                            text = if (info.online) "$serverName · 运行中" else "$serverName · 未连接",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                        if (info.online && (info.hostname.isNotBlank() || info.os.isNotBlank())) {
+                            Text(
+                                text = listOf(info.hostname, "${info.os} (${info.arch})")
+                                    .filter { it.isNotBlank() }
+                                    .joinToString(" · "),
+                                fontSize = 11.sp,
+                                color = TextTertiary
+                            )
+                        }
+                    }
+                }
+                if (isRefreshing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = PrimaryBlue
+                    )
+                } else {
+                    IconButton(onClick = onRefresh, modifier = Modifier.size(30.dp)) {
+                        Icon(
+                            AppIcons.Refresh,
+                            contentDescription = "刷新服务器状态",
+                            tint = PrimaryBlue,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+
+            if (!info.online) {
+                Text(
+                    text = info.error ?: "当前节点离线或未连接，请检查网关状态",
+                    fontSize = 12.sp,
+                    color = TextSecondary
+                )
+            } else {
+                var hasMetric = false
+                if (info.ramUsedMb != null && info.ramTotalMb != null && info.ramTotalMb > 0) {
+                    hasMetric = true
+                    CompactResourceBar(
+                        title = "物理内存 (RAM)",
+                        valueText = "${info.ramUsedMb.toInt()} / ${info.ramTotalMb.toInt()} MB (${((info.ramUsedMb / info.ramTotalMb).coerceIn(0.0, 1.0) * 100).toInt()}%)",
+                        ratio = (info.ramUsedMb / info.ramTotalMb).toFloat().coerceIn(0f, 1f)
+                    )
+                }
+                if (info.swapUsedMb != null && info.swapTotalMb != null && info.swapTotalMb > 0) {
+                    hasMetric = true
+                    CompactResourceBar(
+                        title = "虚拟内存 (Swap)",
+                        valueText = "${info.swapUsedMb.toInt()} / ${info.swapTotalMb.toInt()} MB (${((info.swapUsedMb / info.swapTotalMb).coerceIn(0.0, 1.0) * 100).toInt()}%)",
+                        ratio = (info.swapUsedMb / info.swapTotalMb).toFloat().coerceIn(0f, 1f)
+                    )
+                }
+                if (info.diskFreeGb != null && info.diskTotalGb != null && info.diskTotalGb > 0) {
+                    hasMetric = true
+                    val usedGb = (info.diskTotalGb - info.diskFreeGb).coerceAtLeast(0.0)
+                    val diskRatio = (usedGb / info.diskTotalGb).toFloat().coerceIn(0f, 1f)
+                    CompactResourceBar(
+                        title = "硬盘可用",
+                        valueText = "${String.format(Locale.US, "%.1f", info.diskFreeGb)} / ${String.format(Locale.US, "%.1f", info.diskTotalGb)} GB",
+                        ratio = diskRatio
+                    )
+                }
+                if (!hasMetric) {
+                    Text(
+                        text = "当前节点未返回内存或磁盘统计信息",
+                        fontSize = 12.sp,
+                        color = TextSecondary
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactResourceBar(
+    title: String,
+    valueText: String,
+    ratio: Float
+) {
+    val barColor = when {
+        ratio > 0.85f -> ErrorRed
+        ratio > 0.65f -> WarningAmber
+        else -> PrimaryBlue
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(title, fontSize = 12.sp, color = TextSecondary)
+            Text(valueText, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+        }
+        LinearProgressIndicator(
+            progress = { ratio },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(6.dp)
+                .clip(RoundedCornerShape(50)),
+            color = barColor,
+            trackColor = SurfaceMuted.copy(alpha = 0.8f)
+        )
     }
 }

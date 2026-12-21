@@ -28,6 +28,7 @@ class SettingsStore(context: Context) {
         private const val KEY_FONT_SCALE = "theme_font_scale"
         private const val KEY_CUSTOM_PROMPTS = "custom_slash_prompts_json"
         private const val KEY_CLEANED_WIN_NODE = "migrated_remove_home_win_v31"
+        private const val KEY_CACHED_MODELS_PREFIX = "cached_models_v1_"
     }
 
     fun defaultBuiltInSlashPrompts(): List<SlashPrompt> = listOf(
@@ -172,6 +173,31 @@ class SettingsStore(context: Context) {
 
     fun getSelectedModel(): String = prefs.getString(KEY_SELECTED_MODEL, "default") ?: "default"
     fun setSelectedModel(model: String) = prefs.edit().putString(KEY_SELECTED_MODEL, model).apply()
+
+    fun getCachedModels(serverId: String): Pair<List<String>, String>? {
+        if (serverId.isBlank()) return null
+        val jsonStr = prefs.getString(KEY_CACHED_MODELS_PREFIX + serverId, null) ?: return null
+        return runCatching {
+            val obj = JSONObject(jsonStr)
+            val arr = obj.optJSONArray("ids") ?: JSONArray()
+            val ids = (0 until arr.length()).mapNotNull { i ->
+                arr.optString(i).takeIf { it.isNotBlank() }
+            }
+            val raw = obj.optString("raw", "")
+            if (ids.isEmpty() && raw.isBlank()) null else (ids to raw)
+        }.getOrNull()
+    }
+
+    fun saveCachedModels(serverId: String, ids: List<String>, raw: String) {
+        if (serverId.isBlank() || (ids.isEmpty() && raw.isBlank())) return
+        val arr = JSONArray()
+        ids.forEach { arr.put(it) }
+        val obj = JSONObject()
+            .put("ids", arr)
+            .put("raw", raw)
+            .put("saved_at", System.currentTimeMillis())
+        prefs.edit().putString(KEY_CACHED_MODELS_PREFIX + serverId, obj.toString()).apply()
+    }
 
     fun getBlockPhoneGitPush(): Boolean = prefs.getBoolean(KEY_BLOCK_PHONE_GIT_PUSH, true)
     fun setBlockPhoneGitPush(blocked: Boolean) = prefs.edit().putBoolean(KEY_BLOCK_PHONE_GIT_PUSH, blocked).apply()

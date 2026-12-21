@@ -2,5 +2,7 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <cache-path name="share_exports" path="share_exports/" />
     <cache-path name="camera_temp" path="camera_temp/" />
+    <cache-path name="attachment_cache" path="attachment_cache/" />
+    <cache-path name="voice_notes" path="voice_notes/" />
     <cache-path name="root_cache" path="." />
 </paths>

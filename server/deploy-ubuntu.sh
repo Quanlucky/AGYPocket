@@ -76,6 +76,10 @@ echo "[5/6] 安装 AGY Pocket 网关到 ${INSTALL_DIR}..."
 ${SUDO} mkdir -p "${INSTALL_DIR}" "${WORKSPACE_DIR}"
 ${SUDO} cp "${SCRIPT_DIR}/server.py" "${INSTALL_DIR}/server.py"
 ${SUDO} chmod +x "${INSTALL_DIR}/server.py"
+if [[ -d "${SCRIPT_DIR}/agy_gateway" ]]; then
+  ${SUDO} rm -rf "${INSTALL_DIR}/agy_gateway"
+  ${SUDO} cp -r "${SCRIPT_DIR}/agy_gateway" "${INSTALL_DIR}/agy_gateway"
+fi
 if [[ -f "${SCRIPT_DIR}/deploy-termux.sh" ]]; then
   ${SUDO} cp "${SCRIPT_DIR}/deploy-termux.sh" "${INSTALL_DIR}/deploy-termux.sh"
   ${SUDO} chmod +x "${INSTALL_DIR}/deploy-termux.sh"

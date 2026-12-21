@@ -40,6 +40,7 @@ cat > "${PROJECTS_DIR}/.stignore" <<'EOF'
 // AGY Pocket Syncthing 忽略规则（双端通用）
 /.tools
 /.agy-pocket
+/.agy-sync/uploads
 /AGYPocket/android-app/build
 /AGYPocket/android-app/app/build
 /AGYPocket/android-app/.gradle

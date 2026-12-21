@@ -4,5 +4,7 @@
   "token": "REPLACE_WITH_YOUR_SECRET_TOKEN",
   "workspace_root": "~/projects",
   "agy_bin": "agy",
-  "default_mode": "auto"
+  "default_mode": "auto",
+  "allow_git_push": false,
+  "allow_query_token": false
 }

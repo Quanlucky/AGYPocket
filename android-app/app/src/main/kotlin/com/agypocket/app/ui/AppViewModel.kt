@@ -15,12 +15,19 @@ import com.agypocket.app.model.ChatMessage
 import com.agypocket.app.model.ConversationItem
 import com.agypocket.app.model.FileEntry
 import com.agypocket.app.model.GitBranchesInfo
+import com.agypocket.app.model.GitChangesPreview
 import com.agypocket.app.model.GitStatusInfo
 import com.agypocket.app.model.LoginChallenge
+import com.agypocket.app.model.MediaPreviewTarget
+import com.agypocket.app.model.MessageAttachment
 import com.agypocket.app.model.ModelFamilyGroup
 import com.agypocket.app.model.PendingAttachment
+import com.agypocket.app.model.PendingElicitationRequest
+import com.agypocket.app.model.PendingPermissionRequest
 import com.agypocket.app.model.ProjectItem
+import com.agypocket.app.model.QueuedPrompt
 import com.agypocket.app.model.SearchHit
+import com.agypocket.app.model.ServerCacheStats
 import com.agypocket.app.model.ServerInfo
 import com.agypocket.app.model.ServerProfile
 import com.agypocket.app.model.SlashPrompt
@@ -32,6 +39,7 @@ import com.agypocket.app.model.parseModelFamilies
 import com.agypocket.app.service.AgentRunService
 import com.agypocket.app.ui.theme.FontManager
 import com.agypocket.app.ui.theme.LiquidThemeConfig
+import com.agypocket.app.util.FileOpener
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -59,17 +67,25 @@ data class AppUiState(
 
     val gitStatus: GitStatusInfo? = null,
     val gitBranches: GitBranchesInfo? = null,
+    val pendingPushChanges: GitChangesPreview? = null,
+    val isLoadingPushChanges: Boolean = false,
     val currentBrowseDir: String = "",
     val projectFiles: List<FileEntry> = emptyList(),
+    val projectFileIndex: List<String> = emptyList(),
     val isLoadingFiles: Boolean = false,
     val viewingFilePath: String? = null,
     val viewingFileContent: String? = null,
+    val viewingFileEditable: Boolean = false,
+    val viewingFileProject: String = "",
     val isSavingFile: Boolean = false,
     val viewingVcd: VcdWaveformData? = null,
     val isLoadingVcd: Boolean = false,
+    val mediaPreviewTarget: MediaPreviewTarget? = null,
+    val downloadingFileName: String? = null,
     val viewingDiffText: String? = null,
     val execOutputText: String? = null,
     val isBusyProjectOp: Boolean = false,
+    val isRefreshingServerInfo: Boolean = false,
 
     // Live Streaming Terminal state
     val terminalLines: List<String> = emptyList(),
@@ -82,10 +98,11 @@ data class AppUiState(
     val searchResults: List<SearchHit> = emptyList(),
     val isSearching: Boolean = false,
 
-    // Multimodal image attachment & Slash commands
-    val pendingAttachment: PendingAttachment? = null,
+    // Multimodal attachments (up to 5 simultaneous: voice + images + files) & Slash commands
+    val pendingAttachments: List<PendingAttachment> = emptyList(),
     val slashPrompts: List<SlashPrompt> = emptyList(),
     val pendingPromptDraft: String? = null,
+    val composerDraft: String = "",
 
     val conversations: List<ConversationItem> = emptyList(),
     val activeConversationId: String = "",
@@ -96,6 +113,7 @@ data class AppUiState(
     val agentMode: String = "auto",
     val selectedModel: String = "default",
     val modelFamilies: List<ModelFamilyGroup> = emptyList(),
+    val isLoadingModels: Boolean = false,
     val usageInfo: UsageInfo = UsageInfo(),
     val isLoadingUsage: Boolean = false,
     val accountsState: AccountsState = AccountsState(),
@@ -103,14 +121,25 @@ data class AppUiState(
     val pendingLoginChallenge: LoginChallenge? = null,
     val syncStatus: SyncStatusInfo = SyncStatusInfo(),
     val isSyncingNow: Boolean = false,
+    val serverCacheStats: ServerCacheStats = ServerCacheStats(),
+    val isLoadingServerCache: Boolean = false,
+    val isCleaningServerCache: Boolean = false,
     val blockPhoneGitPush: Boolean = true,
     val themeConfig: LiquidThemeConfig = LiquidThemeConfig(),
     val customFontsVersion: Int = 0,
 
     val messages: List<ChatMessage> = emptyList(),
+    val queuedPrompts: List<QueuedPrompt> = emptyList(),
+    val conversationTotalTokens: Int = 0,
+    val dismissedCompactBanner: Boolean = false,
     val isStreaming: Boolean = false,
     val isReconnectingStream: Boolean = false,
     val activeRunId: String = "",
+    val pendingPermission: PendingPermissionRequest? = null,
+    val isSubmittingPermission: Boolean = false,
+    val pendingElicitation: PendingElicitationRequest? = null,
+    val isSubmittingElicitation: Boolean = false,
+    val dismissedLocalElicitationId: String = "",
     val localTermuxOnline: Boolean = false,
     val snackbarMessage: String? = null
 ) {
@@ -156,6 +185,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var terminalJob: Job? = null
     private var searchJob: Job? = null
     private var lastConversationsRefreshMs: Long = 0L
+    private var lastServerInfoRefreshMs: Long = 0L
+    private val draftsByConversation = mutableMapOf<String, String>()
+
+    fun updateComposerDraft(text: String) {
+        val key = _state.value.activeConversationId.ifBlank { "__new__" }
+        if (text.isEmpty()) draftsByConversation.remove(key) else draftsByConversation[key] = text
+        _state.update { it.copy(composerDraft = text) }
+    }
+
+    private fun saveCurrentDraftAndLoad(targetConversationId: String): String {
+        val curKey = _state.value.activeConversationId.ifBlank { "__new__" }
+        val curText = _state.value.composerDraft
+        if (curText.isEmpty()) draftsByConversation.remove(curKey) else draftsByConversation[curKey] = curText
+        val targetKey = targetConversationId.ifBlank { "__new__" }
+        return draftsByConversation[targetKey].orEmpty()
+    }
 
     init {
         // Clean up any leftover heavy custom wallpaper cache files from older versions
@@ -173,17 +218,50 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val theme = store.loadThemeConfig()
         val prompts = store.loadSlashPrompts()
 
+        val resolvedActiveId = if (servers.any { it.id == activeId }) activeId else (servers.firstOrNull()?.id ?: "")
+        val cachedModels = store.getCachedModels(resolvedActiveId)?.let { (ids, raw) ->
+            parseModelFamilies(ids, raw)
+        } ?: emptyList()
+
         _state.value = AppUiState(
             servers = servers,
-            activeServerId = if (servers.any { it.id == activeId }) activeId else (servers.firstOrNull()?.id ?: ""),
+            activeServerId = resolvedActiveId,
             activeProject = activeProj,
             agentMode = mode,
             selectedModel = model,
+            modelFamilies = cachedModels,
             blockPhoneGitPush = blockPush,
             themeConfig = theme,
             slashPrompts = prompts
         )
         refreshServerAndProjects()
+        viewModelScope.launch(Dispatchers.IO) {
+            cleanupStaleTempCaches(application)
+        }
+    }
+
+    private fun cleanupStaleTempCaches(app: Application) {
+        // Keep local temp files (share cards / camera shots / raw voice notes) for 30 days
+        val cutoffMs = System.currentTimeMillis() - 30L * 24L * 3600L * 1000L
+        val protectedPaths = _state.value.pendingAttachments
+            .flatMap { listOf(it.localCachePath, it.localUri) }
+            .filter { it.isNotBlank() }
+            .toSet()
+        listOf("share_exports", "camera_temp", "voice_notes").forEach { dirName ->
+            runCatching {
+                val dir = File(app.cacheDir, dirName)
+                if (!dir.isDirectory) return@forEach
+                dir.listFiles()?.forEach { file ->
+                    if (
+                        file.isFile &&
+                        file.lastModified() < cutoffMs &&
+                        file.absolutePath !in protectedPaths
+                    ) {
+                        runCatching { file.delete() }
+                    }
+                }
+            }
+        }
     }
 
     fun clearSnackbar() {
@@ -196,25 +274,40 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectServer(serverId: String) {
         store.setActiveServerId(serverId)
+        val cachedModels = store.getCachedModels(serverId)?.let { (ids, raw) ->
+            parseModelFamilies(ids, raw)
+        } ?: emptyList()
         _state.update {
             it.copy(
                 activeServerId = serverId,
                 serverInfo = ServerInfo(),
+                modelFamilies = cachedModels,
                 usageInfo = UsageInfo(),
                 accountsState = AccountsState(),
+                serverCacheStats = ServerCacheStats(),
                 pendingLoginChallenge = null,
+                pendingPermission = null,
+                isSubmittingPermission = false,
+                pendingElicitation = null,
+                isSubmittingElicitation = false,
+                dismissedLocalElicitationId = "",
                 projects = emptyList(),
                 gitStatus = null,
+                pendingPushChanges = null,
                 projectFiles = emptyList(),
+                projectFileIndex = emptyList(),
                 viewingVcd = null,
                 searchQuery = "",
                 searchResults = emptyList(),
-                pendingAttachment = null,
+                pendingAttachments = emptyList(),
                 activeConversationId = "",
                 activeParentConversationId = "",
                 activeConversationTitle = "",
                 activeConversationSource = "",
-                messages = emptyList()
+                messages = emptyList(),
+                queuedPrompts = emptyList(),
+                conversationTotalTokens = 0,
+                dismissedCompactBanner = false
             )
         }
         refreshServerAndProjects(refreshQuota = true)
@@ -300,8 +393,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _state.update {
             it.copy(
                 activeProject = projectName,
+                currentBrowseDir = "",
                 gitStatus = null,
+                pendingPushChanges = null,
                 projectFiles = emptyList(),
+                projectFileIndex = emptyList(),
                 activeConversationId = ""
             )
         }
@@ -311,16 +407,44 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         refreshConversations()
     }
 
+    fun refreshServerInfoIfStale(minIntervalMs: Long = 30_000L) {
+        val cur = _state.value
+        if (cur.isCheckingServer || cur.isRefreshingServerInfo) return
+        if (System.currentTimeMillis() - lastServerInfoRefreshMs < minIntervalMs) return
+        refreshServerInfoNow()
+    }
+
+    fun refreshServerInfoNow() {
+        val server = _state.value.activeServer ?: return
+        if (_state.value.isRefreshingServerInfo) return
+        val targetServerId = server.id
+        viewModelScope.launch {
+            _state.update { it.copy(isRefreshingServerInfo = true) }
+            val info = client.fetchServerInfo(server)
+            lastServerInfoRefreshMs = System.currentTimeMillis()
+            if (_state.value.activeServerId == targetServerId) {
+                _state.update { it.copy(serverInfo = info, isRefreshingServerInfo = false) }
+            } else {
+                _state.update { it.copy(isRefreshingServerInfo = false) }
+            }
+        }
+    }
+
     fun refreshServerAndProjects(refreshQuota: Boolean = true) {
         val server = _state.value.activeServer ?: return
+        // Fetch models immediately in parallel (don't wait for /api/info login check!)
+        refreshModels()
         viewModelScope.launch {
             _state.update { it.copy(isCheckingServer = true) }
             val info = client.fetchServerInfo(server)
+            lastServerInfoRefreshMs = System.currentTimeMillis()
             _state.update { it.copy(serverInfo = info, isCheckingServer = false) }
             if (info.online) {
                 refreshProjects()
                 refreshConversations()
-                refreshModels()
+                if (_state.value.modelFamilies.isEmpty()) {
+                    refreshModels()
+                }
                 if (refreshQuota) {
                     refreshUsage(forceRefresh = false)
                 } else {
@@ -433,6 +557,48 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun refreshServerCacheStats() {
+        val server = _state.value.activeServer ?: return
+        val targetServerId = server.id
+        viewModelScope.launch {
+            _state.update { it.copy(isLoadingServerCache = true) }
+            val stats = client.fetchServerCacheStats(server)
+            if (_state.value.activeServerId == targetServerId) {
+                _state.update { it.copy(serverCacheStats = stats, isLoadingServerCache = false) }
+            } else {
+                _state.update { it.copy(isLoadingServerCache = false) }
+            }
+        }
+    }
+
+    fun cleanServerCache(olderThanDays: Int) {
+        val server = _state.value.activeServer ?: return
+        val targetServerId = server.id
+        viewModelScope.launch {
+            _state.update { it.copy(isCleaningServerCache = true) }
+            val res = client.cleanServerCache(server, olderThanDays)
+            _state.update { it.copy(isCleaningServerCache = false) }
+            res.onSuccess { cleanRes ->
+                if (_state.value.activeServerId == targetServerId && cleanRes.stats.ok) {
+                    _state.update { it.copy(serverCacheStats = cleanRes.stats) }
+                }
+                val freedLabel = when {
+                    cleanRes.freedBytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", cleanRes.freedBytes / (1024.0 * 1024.0))
+                    cleanRes.freedBytes >= 1024L -> "${cleanRes.freedBytes / 1024L} KB"
+                    else -> "${cleanRes.freedBytes} B"
+                }
+                if (cleanRes.deletedCount == 0) {
+                    showToast("该时间范围内没有需要清理的服务器缓存")
+                } else {
+                    showToast("已清理 ${cleanRes.deletedCount} 个服务器缓存文件，释放 $freedLabel")
+                }
+                refreshServerInfoNow()
+            }.onFailure { err ->
+                showToast("清理失败：${err.message}")
+            }
+        }
+    }
+
     fun refreshUsage(forceRefresh: Boolean = true) {
         val server = _state.value.activeServer ?: return
         if (_state.value.isLoadingUsage) return
@@ -451,10 +617,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshModels() {
         val server = _state.value.activeServer ?: return
+        val targetServerId = server.id
         viewModelScope.launch {
+            _state.update { it.copy(isLoadingModels = true) }
             client.fetchModels(server).onSuccess { (ids, raw) ->
                 val groups = parseModelFamilies(ids, raw)
-                _state.update { it.copy(modelFamilies = groups) }
+                if (groups.isNotEmpty()) {
+                    store.saveCachedModels(targetServerId, ids, raw)
+                }
+                if (_state.value.activeServerId == targetServerId) {
+                    _state.update { st ->
+                        st.copy(
+                            modelFamilies = if (groups.isNotEmpty()) groups else st.modelFamilies,
+                            isLoadingModels = false
+                        )
+                    }
+                } else {
+                    _state.update { it.copy(isLoadingModels = false) }
+                }
+            }.onFailure {
+                _state.update { it.copy(isLoadingModels = false) }
             }
         }
     }
@@ -501,6 +683,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val statusRes = client.fetchGitStatus(server, projectName)
             statusRes.onSuccess { st ->
                 _state.update { it.copy(gitStatus = st) }
+            }
+        }
+        refreshProjectFileIndex(projectName)
+    }
+
+    fun refreshProjectFileIndex(projectName: String = _state.value.activeProject) {
+        val server = _state.value.activeServer ?: return
+        if (projectName.isBlank()) {
+            _state.update { it.copy(projectFileIndex = emptyList()) }
+            return
+        }
+        viewModelScope.launch {
+            client.fetchProjectFileIndex(server, projectName).onSuccess { list ->
+                if (_state.value.activeProject == projectName) {
+                    _state.update { it.copy(projectFileIndex = list) }
+                }
             }
         }
     }
@@ -556,19 +754,82 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun gitPush(message: String, project: String = _state.value.activeProject) {
+    fun openGitPushDialog(project: String = _state.value.activeProject) {
+        val server = _state.value.activeServer ?: return
+        if (project.isBlank()) return
+        viewModelScope.launch {
+            _state.update { it.copy(isLoadingPushChanges = true) }
+            val res = client.fetchGitChanges(server, project)
+            _state.update { it.copy(isLoadingPushChanges = false) }
+            res.onSuccess { preview ->
+                _state.update { it.copy(pendingPushChanges = preview) }
+            }.onFailure { err ->
+                // Graceful fallback for older gateway without /git/changes
+                if (err.message?.contains("较旧") == true) {
+                    _state.update {
+                        it.copy(
+                            pendingPushChanges = GitChangesPreview(
+                                branch = it.gitStatus?.branch.orEmpty(),
+                                allowGitPush = true,
+                                files = emptyList()
+                            )
+                        )
+                    }
+                } else {
+                    showToast("获取待提交列表失败：${err.message}")
+                }
+            }
+        }
+    }
+
+    fun closeGitPushDialog() {
+        _state.update { it.copy(pendingPushChanges = null) }
+    }
+
+    fun gitPush(
+        message: String,
+        project: String = _state.value.activeProject,
+        selectedFiles: List<String>? = null
+    ) {
         val server = _state.value.activeServer ?: return
         if (project.isBlank()) return
         viewModelScope.launch {
             _state.update { it.copy(isBusyProjectOp = true) }
-            val res = client.gitPush(server, project, message)
-            _state.update { it.copy(isBusyProjectOp = false) }
+            val res = client.gitPush(server, project, message, selectedFiles)
+            _state.update { it.copy(isBusyProjectOp = false, pendingPushChanges = null) }
             res.onSuccess { out ->
                 showToast("Git Push 成功")
                 _state.update { it.copy(execOutputText = "=== git commit & push ===\n$out") }
                 refreshProjects()
             }.onFailure { err ->
                 _state.update { it.copy(execOutputText = "=== Git Push 错误 ===\n${err.message}") }
+            }
+        }
+    }
+
+    fun restoreCheckpoint(msg: ChatMessage) {
+        val server = _state.value.activeServer ?: return
+        val ref = msg.checkpointRef
+        val project = msg.checkpointProject.ifBlank { _state.value.activeProject }
+        if (ref.isBlank() || project.isBlank()) {
+            showToast("该条消息未绑定可回滚的 Git 快照")
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(isBusyProjectOp = true) }
+            val res = client.restoreGitCheckpoint(
+                server = server,
+                project = project,
+                ref = ref,
+                kind = msg.checkpointKind.ifBlank { "stash" }
+            )
+            _state.update { it.copy(isBusyProjectOp = false) }
+            res.onSuccess { out ->
+                showToast(out)
+                refreshProjects()
+                refreshProjectDetails(project)
+            }.onFailure { err ->
+                showToast("回滚失败：${err.message}")
             }
         }
     }
@@ -612,25 +873,180 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         loadProjectFiles(parent)
     }
 
+    private fun attachmentCacheDir(): File =
+        File(getApplication<Application>().cacheDir, "attachment_cache").apply { mkdirs() }
+
+    private fun trimAttachmentCache() {
+        val dir = attachmentCacheDir()
+        val files = dir.listFiles()?.filter { it.isFile } ?: return
+        val total = files.sumOf { it.length() }
+        val maxBytes = 48L * 1024L * 1024L
+        if (total <= maxBytes) return
+        val keep = _state.value.pendingAttachments.map { it.localCachePath }.toSet() +
+            listOfNotNull(_state.value.mediaPreviewTarget?.localFilePath)
+        var current = total
+        for (f in files.sortedBy { it.lastModified() }) {
+            if (current <= maxBytes * 3 / 4) break
+            if (f.absolutePath in keep) continue
+            val len = f.length()
+            if (runCatching { f.delete() }.getOrDefault(false)) {
+                current -= len
+            }
+        }
+    }
+
+    fun closeMediaPreview() {
+        _state.update { it.copy(mediaPreviewTarget = null) }
+    }
+
+    fun openCachedFileExternal(file: File) {
+        val app = getApplication<Application>()
+        FileOpener.openWithExternalApp(app, file).onFailure { err ->
+            showToast("无法调用外部应用打开：${err.message}")
+        }
+    }
+
+    fun shareCachedFile(file: File) {
+        val app = getApplication<Application>()
+        FileOpener.shareFile(app, file).onFailure { err ->
+            showToast("分享文件失败：${err.message}")
+        }
+    }
+
+    private fun openLocalCachedFile(file: File, displayName: String) {
+        if (!file.isFile || file.length() <= 0L) {
+            showToast("本地缓存文件已失效，请重试")
+            return
+        }
+        val name = displayName.ifBlank { file.name }
+        when {
+            FileOpener.isImage(name) || FileOpener.isImage(file.name) -> {
+                _state.update {
+                    it.copy(mediaPreviewTarget = MediaPreviewTarget.ImagePreview(fileName = name, localFilePath = file.absolutePath))
+                }
+            }
+            FileOpener.isAudio(name) || FileOpener.isAudio(file.name) -> {
+                _state.update {
+                    it.copy(mediaPreviewTarget = MediaPreviewTarget.AudioPreview(fileName = name, localFilePath = file.absolutePath))
+                }
+            }
+            FileOpener.isTextCode(name) && file.length() <= 512 * 1024L -> {
+                viewModelScope.launch {
+                    val text = withContext(Dispatchers.IO) {
+                        runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
+                    }
+                    if (text != null) {
+                        _state.update {
+                            it.copy(
+                                viewingFilePath = name,
+                                viewingFileContent = text,
+                                viewingFileEditable = false,
+                                viewingFileProject = ""
+                            )
+                        }
+                    } else {
+                        openCachedFileExternal(file)
+                    }
+                }
+            }
+            else -> {
+                openCachedFileExternal(file)
+            }
+        }
+    }
+
+    fun previewPendingAttachment(att: PendingAttachment) {
+        val cached = att.localCachePath.takeIf { it.isNotBlank() }?.let { File(it) }
+        if (cached != null && cached.isFile && cached.length() > 0L) {
+            openLocalCachedFile(cached, att.fileName)
+            return
+        }
+        if (att.remotePath.isNotBlank()) {
+            openRemoteFileForPreview(att.remotePath, att.fileName)
+            return
+        }
+        if (att.isUploading) {
+            showToast("附件正在准备中，请稍候 1 秒再点击预览")
+        } else {
+            showToast("暂时无法预览该附件")
+        }
+    }
+
+    fun openMessageAttachment(att: MessageAttachment) {
+        val cached = att.localPath.takeIf { it.isNotBlank() }?.let { File(it) }
+        if (cached != null && cached.isFile && cached.length() > 0L) {
+            openLocalCachedFile(cached, att.fileName)
+            return
+        }
+        val target = att.remotePath.ifBlank { att.fileName }
+        if (target.isBlank()) {
+            showToast("该附件缺少可打开的路径")
+            return
+        }
+        openRemoteFileForPreview(target, att.fileName)
+    }
+
+    private fun openRemoteFileForPreview(remotePath: String, displayNameHint: String = "") {
+        val server = _state.value.activeServer
+        if (server == null) {
+            showToast("请先连接服务器再打开该文件")
+            return
+        }
+        val label = displayNameHint.ifBlank {
+            val rawBase = remotePath.substringBefore('#').substringBefore('?').replace('\\', '/').substringAfterLast('/')
+            runCatching { java.net.URLDecoder.decode(rawBase, "UTF-8") }.getOrDefault(rawBase).ifBlank { remotePath }
+        }
+        val project = _state.value.activeProject
+        viewModelScope.launch {
+            _state.update { it.copy(downloadingFileName = label) }
+            val res = client.downloadRawFile(server, remotePath, project, attachmentCacheDir())
+            _state.update { it.copy(downloadingFileName = null) }
+            res.onSuccess { localFile ->
+                trimAttachmentCache()
+                openLocalCachedFile(localFile, label)
+            }.onFailure { err ->
+                showToast("打开文件失败：${err.message}")
+            }
+        }
+    }
+
     fun openFile(relPath: String, project: String = _state.value.activeProject) {
         val server = _state.value.activeServer ?: return
+        val clean = relPath.trim()
+        if (clean.isBlank()) return
+        if (FileOpener.isVcd(clean)) {
+            openVcdWaveform(clean)
+            return
+        }
+        if (FileOpener.isImage(clean) || FileOpener.isAudio(clean) || !FileOpener.isTextCode(clean)) {
+            openRemoteFileForPreview(clean)
+            return
+        }
         val targetProject = project.ifBlank { _state.value.projects.firstOrNull()?.name ?: "" }
         if (targetProject.isBlank()) {
-            showToast("当前未选中项目，请先在侧边栏进入一个项目目录")
+            openRemoteFileForPreview(clean)
             return
         }
         viewModelScope.launch {
             _state.update { it.copy(isBusyProjectOp = true) }
-            val res = client.fetchFileSmart(server, targetProject, relPath)
+            val res = client.fetchFileSmart(server, targetProject, clean)
             _state.update { it.copy(isBusyProjectOp = false) }
             res.onSuccess { (resolvedPath, content) ->
                 if (_state.value.activeProject.isBlank()) {
                     store.setActiveProject(targetProject)
                     _state.update { it.copy(activeProject = targetProject) }
                 }
-                _state.update { it.copy(viewingFilePath = resolvedPath, viewingFileContent = content) }
-            }.onFailure { err ->
-                showToast("打开文件失败：${err.message}")
+                _state.update {
+                    it.copy(
+                        viewingFilePath = resolvedPath,
+                        viewingFileContent = content,
+                        viewingFileEditable = true,
+                        viewingFileProject = targetProject
+                    )
+                }
+            }.onFailure {
+                // Fallback to /api/file/raw for cross-project / Windows / absolute / .agy-sync / large text files
+                openRemoteFileForPreview(clean)
             }
         }
     }
@@ -638,11 +1054,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun openFileFromChat(rawPath: String) {
         val clean = rawPath.trim()
         if (clean.isBlank()) return
-        if (clean.endsWith(".vcd", ignoreCase = true)) {
-            openVcdWaveform(clean)
-        } else {
-            openFile(clean)
+        if (clean.startsWith("http://", ignoreCase = true) || clean.startsWith("https://", ignoreCase = true)) {
+            FileOpener.openWebUrl(getApplication(), clean).onFailure { err ->
+                showToast("无法打开网页链接：${err.message}")
+            }
+            return
         }
+        if (FileOpener.isVcd(clean)) {
+            openVcdWaveform(clean)
+            return
+        }
+        if (FileOpener.isImage(clean) || FileOpener.isAudio(clean) || !FileOpener.isTextCode(clean)) {
+            openRemoteFileForPreview(clean)
+            return
+        }
+        openFile(clean)
     }
 
     fun regenerateAssistantMessage(aiMessage: ChatMessage) {
@@ -658,13 +1084,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             msgs.lastOrNull { it.isUser }
         }
         val prompt = prevUser?.text?.trim().orEmpty()
-        if (prompt.isBlank()) {
+        val prevAtts = prevUser?.attachments.orEmpty()
+            .filter { it.remotePath.isNotBlank() }
+            .map {
+                PendingAttachment(
+                    localUri = it.localPath,
+                    fileName = it.fileName,
+                    remotePath = it.remotePath,
+                    localCachePath = it.localPath,
+                    isUploading = false
+                )
+            }
+        if (prompt.isBlank() && prevAtts.isEmpty()) {
             showToast("未找到对应的提问内容")
             return
         }
         // Strip leading attachment label if any before re-sending
         val cleanPrompt = prompt.lines().dropWhile { it.startsWith("[已附带") }.joinToString("\n").trim().ifBlank { prompt }
-        sendPrompt(cleanPrompt)
+        sendPrompt(cleanPrompt, preResolvedAttachments = prevAtts)
     }
 
     fun probeLocalTermux() {
@@ -674,19 +1111,36 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun closeFileViewer() = _state.update { it.copy(viewingFilePath = null, viewingFileContent = null, isSavingFile = false) }
+    fun closeFileViewer() = _state.update {
+        it.copy(
+            viewingFilePath = null,
+            viewingFileContent = null,
+            viewingFileEditable = false,
+            viewingFileProject = "",
+            isSavingFile = false
+        )
+    }
 
-    fun saveOpenFile(relPath: String, newContent: String, project: String = _state.value.activeProject) {
+    fun saveOpenFile(
+        relPath: String,
+        newContent: String,
+        project: String = _state.value.viewingFileProject.ifBlank { _state.value.activeProject }
+    ) {
         val server = _state.value.activeServer ?: return
-        if (project.isBlank() || relPath.isBlank()) return
+        if (!_state.value.viewingFileEditable) {
+            showToast("该文件为只读预览，不支持保存到云端")
+            return
+        }
+        val targetProject = project.ifBlank { _state.value.viewingFileProject }.ifBlank { _state.value.activeProject }
+        if (targetProject.isBlank() || relPath.isBlank()) return
         viewModelScope.launch {
             _state.update { it.copy(isSavingFile = true) }
-            val res = client.saveFileContent(server, project, relPath, newContent)
+            val res = client.saveFileContent(server, targetProject, relPath, newContent)
             _state.update { it.copy(isSavingFile = false) }
             res.onSuccess {
                 _state.update { it.copy(viewingFileContent = newContent) }
                 showToast("已保存 $relPath（云端生效，Syncthing 将自动同步）")
-                refreshProjectDetails(project)
+                refreshProjectDetails(targetProject)
             }.onFailure { err ->
                 showToast("保存失败：${err.message}")
             }
@@ -849,7 +1303,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         conversations = emptyList(),
                         activeConversationId = "",
                         activeConversationTitle = "",
-                        messages = emptyList()
+                        messages = emptyList(),
+                        queuedPrompts = emptyList(),
+                        conversationTotalTokens = 0,
+                        dismissedCompactBanner = false
                     )
                 }
                 showToast("已清空当前服务器的所有历史对话")
@@ -887,19 +1344,36 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startNewConversation() {
+        val hadQueue = _state.value.queuedPrompts.isNotEmpty()
+        streamJob?.cancel()
+        val nextDraft = saveCurrentDraftAndLoad("")
         _state.update {
             it.copy(
                 activeConversationId = "",
                 activeParentConversationId = "",
                 activeConversationTitle = "",
                 activeConversationSource = "",
-                messages = emptyList()
+                messages = emptyList(),
+                queuedPrompts = emptyList(),
+                conversationTotalTokens = 0,
+                dismissedCompactBanner = false,
+                isStreaming = false,
+                isReconnectingStream = false,
+                activeRunId = "",
+                pendingPermission = null,
+                pendingElicitation = null,
+                dismissedLocalElicitationId = "",
+                composerDraft = nextDraft
             )
         }
+        if (hadQueue) showToast("已清空上一对话的待发队列")
     }
 
     fun startNewConversationInProject(projectName: String) {
+        val hadQueue = _state.value.queuedPrompts.isNotEmpty()
+        streamJob?.cancel()
         store.setActiveProject(projectName)
+        val nextDraft = saveCurrentDraftAndLoad("")
         _state.update {
             it.copy(
                 activeProject = projectName,
@@ -907,20 +1381,42 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 activeParentConversationId = "",
                 activeConversationTitle = "",
                 activeConversationSource = "",
-                messages = emptyList()
+                messages = emptyList(),
+                queuedPrompts = emptyList(),
+                conversationTotalTokens = 0,
+                dismissedCompactBanner = false,
+                isStreaming = false,
+                isReconnectingStream = false,
+                activeRunId = "",
+                pendingPermission = null,
+                pendingElicitation = null,
+                dismissedLocalElicitationId = "",
+                composerDraft = nextDraft
             )
         }
+        if (hadQueue) showToast("已清空上一对话的待发队列")
         if (projectName.isNotBlank()) {
             refreshProjectDetails(projectName)
         }
     }
 
     fun resumeConversation(item: ConversationItem) {
+        val cur = _state.value
+        if (
+            item.conversationId.isNotBlank() &&
+            item.conversationId == cur.activeConversationId &&
+            (cur.messages.isNotEmpty() || cur.isStreaming || cur.isLoadingMessages)
+        ) {
+            return
+        }
+        val hadQueue = _state.value.queuedPrompts.isNotEmpty()
         val server = _state.value.activeServer
         val targetProject = if (item.project == "(workspace)") "" else item.project
         if (targetProject != _state.value.activeProject) {
             store.setActiveProject(targetProject)
         }
+        streamJob?.cancel()
+        val nextDraft = saveCurrentDraftAndLoad(item.conversationId)
         _state.update {
             it.copy(
                 activeProject = targetProject,
@@ -929,9 +1425,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 activeConversationTitle = item.title,
                 activeConversationSource = item.source,
                 messages = emptyList(),
+                queuedPrompts = emptyList(),
+                conversationTotalTokens = 0,
+                dismissedCompactBanner = false,
+                isStreaming = false,
+                isReconnectingStream = false,
+                activeRunId = "",
+                pendingPermission = null,
+                pendingElicitation = null,
+                dismissedLocalElicitationId = "",
+                composerDraft = nextDraft,
                 isLoadingMessages = true
             )
         }
+        if (targetProject.isNotBlank()) {
+            refreshProjectFileIndex(targetProject)
+        }
+        if (hadQueue) showToast("切换对话，已清空待发队列")
         if (server == null) {
             _state.update { it.copy(isLoadingMessages = false) }
             return
@@ -939,6 +1449,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = client.fetchConversationMessages(server, item.conversationId)
             res.onSuccess { (src, loaded) ->
+                if (_state.value.activeConversationId != item.conversationId) return@onSuccess
                 val resolvedSource = src.ifBlank { item.source }
                 val finalMsgs = if (loaded.isNotEmpty()) {
                     loaded
@@ -951,14 +1462,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     )
                 }
+                val loadedTokens = finalMsgs.maxOfOrNull { it.tokenCount } ?: 0
                 _state.update {
                     it.copy(
                         activeConversationSource = resolvedSource,
                         messages = finalMsgs,
+                        conversationTotalTokens = loadedTokens,
                         isLoadingMessages = false
                     )
                 }
+                // Check if this conversation currently has a live running task on the server -> auto-reattach stream & popups!
+                val activeRun = client.fetchActiveRuns(server).firstOrNull {
+                    !it.done && it.conversationId == item.conversationId
+                }
+                if (activeRun != null && _state.value.activeConversationId == item.conversationId && !_state.value.isStreaming) {
+                    reattachActiveRun(server, activeRun.runId, targetProject)
+                }
             }.onFailure {
+                if (_state.value.activeConversationId != item.conversationId) return@onFailure
                 _state.update {
                     it.copy(
                         messages = listOf(
@@ -975,19 +1496,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Create a clean Desktop-style child sub-branch under the root main conversation:
+     * ZERO duplicated history bubbles stored on disk; parent context is bridged silently on turn 1.
+     */
     fun forkCurrentConversation(branchTitle: String) {
         val server = _state.value.activeServer ?: return
         val curId = _state.value.activeConversationId
         if (curId.isBlank()) {
-            showToast("请先发送至少一条消息再开启分支对话")
+            showToast("请先发送至少一条消息再开启子分支对话")
             return
         }
-        // Always attach sibling branches to the root main conversation if already inside a branch (or support nested!)
         val parentId = _state.value.activeParentConversationId.ifBlank { curId }
         val proj = _state.value.activeProject.ifBlank { "(workspace)" }
         viewModelScope.launch {
-            val res = client.forkConversation(server, parentId, proj, branchTitle.trim())
+            val res = client.forkConversation(server, parentId, proj, branchTitle.trim(), mode = "branch")
             res.onSuccess { (branchItem, msgs) ->
+                val nextDraft = saveCurrentDraftAndLoad(branchItem.conversationId)
                 _state.update { st ->
                     st.copy(
                         conversations = listOf(branchItem) + st.conversations.filterNot { it.conversationId == branchItem.conversationId },
@@ -995,12 +1520,59 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         activeParentConversationId = branchItem.parentConversationId,
                         activeConversationTitle = branchItem.title,
                         activeConversationSource = "branch",
-                        messages = msgs
+                        messages = msgs,
+                        composerDraft = nextDraft
                     )
                 }
-                showToast("已创建分支：${branchItem.title}")
+                showToast("已创建子分支：${branchItem.title}")
             }.onFailure { err ->
                 showToast(err.message ?: "创建分支失败")
+            }
+        }
+    }
+
+    /**
+     * Fork the current conversation (up to an optional message ID) into a standalone top-level main
+     * conversation in the current workspace/project — NEVER nested under the original and NEVER copying
+     * child branches, matching Antigravity Desktop's Fork Conversation behavior.
+     */
+    fun forkAsStandaloneConversation(upToMessageId: String = "", customTitle: String = "") {
+        val server = _state.value.activeServer ?: return
+        val curId = _state.value.activeConversationId
+        if (curId.isBlank()) {
+            showToast("请先发送至少一条消息再分叉对话")
+            return
+        }
+        val proj = _state.value.activeProject.ifBlank { "(workspace)" }
+        val baseTitle = _state.value.activeConversationTitle.trim()
+        val finalTitle = customTitle.trim().ifBlank {
+            if (baseTitle.isNotBlank()) "分叉 · ${baseTitle.take(18)}" else ""
+        }
+        viewModelScope.launch {
+            val res = client.forkConversation(
+                server = server,
+                parentConversationId = curId,
+                project = proj,
+                title = finalTitle,
+                mode = "standalone",
+                upToMessageId = upToMessageId
+            )
+            res.onSuccess { (forkItem, msgs) ->
+                val nextDraft = saveCurrentDraftAndLoad(forkItem.conversationId)
+                _state.update { st ->
+                    st.copy(
+                        conversations = listOf(forkItem) + st.conversations.filterNot { it.conversationId == forkItem.conversationId },
+                        activeConversationId = forkItem.conversationId,
+                        activeParentConversationId = "",
+                        activeConversationTitle = forkItem.title,
+                        activeConversationSource = forkItem.source.ifBlank { "pocket" },
+                        messages = msgs,
+                        composerDraft = nextDraft
+                    )
+                }
+                showToast("已分叉为新主对话：${forkItem.title}")
+            }.onFailure { err ->
+                showToast(err.message ?: "分叉对话失败")
             }
         }
     }
@@ -1032,7 +1604,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 // Wait briefly for parent messages then send merge summary directly into main conversation
                 kotlinx.coroutines.delay(450)
                 if (mergePrompt.isNotBlank()) {
-                    sendPrompt(mergePrompt)
+                    sendPrompt(mergePrompt, preResolvedAttachments = emptyList())
                 }
                 showToast("已将分支「$branchTitle」结论合并回主对话")
             }.onFailure { err ->
@@ -1096,23 +1668,30 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(searchQuery = "", searchResults = emptyList(), isSearching = false) }
     }
 
+    private val maxPendingAttachments = 5
+
     fun attachImageUri(uri: Uri, fileName: String = "photo.jpg") {
         val server = _state.value.activeServer
         if (server == null) {
             showToast("请先连接服务器再上传图片")
             return
         }
+        if (_state.value.pendingAttachments.size >= maxPendingAttachments) {
+            showToast("单条消息最多附带 $maxPendingAttachments 个附件，请先发送或移除部分附件")
+            return
+        }
+        val targetServerId = server.id
+        val pending = PendingAttachment(
+            localUri = uri.toString(),
+            fileName = fileName,
+            isUploading = true
+        )
+        val attId = pending.id
         _state.update {
-            it.copy(
-                pendingAttachment = PendingAttachment(
-                    localUri = uri.toString(),
-                    fileName = fileName,
-                    isUploading = true
-                )
-            )
+            it.copy(pendingAttachments = it.pendingAttachments + pending)
         }
         viewModelScope.launch {
-            val encoded = withContext(Dispatchers.IO) {
+            val prepared = withContext(Dispatchers.IO) {
                 runCatching {
                     val cr = getApplication<Application>().contentResolver
                     val orig = cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } ?: return@runCatching null
@@ -1127,29 +1706,48 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     scaled.compress(Bitmap.CompressFormat.JPEG, 86, baos)
                     if (scaled !== orig) scaled.recycle()
                     orig.recycle()
-                    Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+                    val jpegBytes = baos.toByteArray()
+                    val safeName = fileName.replace(Regex("[^a-zA-Z0-9._\\-\\u4e00-\\u9fa5]"), "_").let {
+                        if (it.contains('.')) it else "$it.jpg"
+                    }
+                    val cacheFile = File(attachmentCacheDir(), "pre_${System.currentTimeMillis()}_$safeName")
+                    cacheFile.writeBytes(jpegBytes)
+                    trimAttachmentCache()
+                    Base64.encodeToString(jpegBytes, Base64.NO_WRAP) to cacheFile.absolutePath
                 }.getOrNull()
             }
-            if (encoded.isNullOrBlank()) {
-                _state.update { it.copy(pendingAttachment = null) }
+            if (prepared == null) {
+                _state.update { st -> st.copy(pendingAttachments = st.pendingAttachments.filterNot { it.id == attId }) }
                 showToast("读取图片失败")
                 return@launch
             }
+            val (encoded, cachedPath) = prepared
+            // Make local preview available immediately even while upload is still in flight!
+            _state.update { st ->
+                st.copy(
+                    pendingAttachments = st.pendingAttachments.map { att ->
+                        if (att.id == attId) att.copy(localCachePath = cachedPath) else att
+                    }
+                )
+            }
             val uploadRes = client.uploadImageBase64(server, fileName, encoded)
             uploadRes.onSuccess { remotePath ->
-                _state.update {
-                    it.copy(
-                        pendingAttachment = PendingAttachment(
-                            localUri = uri.toString(),
-                            fileName = fileName,
-                            remotePath = remotePath,
-                            isUploading = false
-                        )
+                if (_state.value.activeServerId != targetServerId) return@onSuccess
+                _state.update { st ->
+                    st.copy(
+                        pendingAttachments = st.pendingAttachments.map { att ->
+                            if (att.id == attId) att.copy(remotePath = remotePath, localCachePath = cachedPath, isUploading = false) else att
+                        }
                     )
                 }
-                showToast("图片已上传，发送消息即可让 AI 分析")
+                val count = _state.value.pendingAttachments.size
+                if (count > 1) {
+                    showToast("图片已添加（当前共 $count 个附件），点附件条可预览")
+                } else {
+                    showToast("图片已就绪，点击附件条可预览，或直接发送")
+                }
             }.onFailure { err ->
-                _state.update { it.copy(pendingAttachment = null) }
+                _state.update { st -> st.copy(pendingAttachments = st.pendingAttachments.filterNot { it.id == attId }) }
                 showToast(err.message ?: "图片上传失败")
             }
         }
@@ -1175,55 +1773,81 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        if (_state.value.pendingAttachments.size >= maxPendingAttachments) {
+            showToast("单条消息最多附带 $maxPendingAttachments 个附件，请先发送或移除部分附件")
+            return
+        }
+        val targetServerId = server.id
+        val pending = PendingAttachment(
+            localUri = uri.toString(),
+            fileName = resolvedName,
+            isUploading = true
+        )
+        val attId = pending.id
         _state.update {
-            it.copy(
-                pendingAttachment = PendingAttachment(
-                    localUri = uri.toString(),
-                    fileName = resolvedName,
-                    isUploading = true
-                )
-            )
+            it.copy(pendingAttachments = it.pendingAttachments + pending)
         }
         viewModelScope.launch {
-            val encoded = withContext(Dispatchers.IO) {
+            val prepared = withContext(Dispatchers.IO) {
                 runCatching {
                     val bytes = app.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching null
-                    if (bytes.size > 10 * 1024 * 1024) return@runCatching "TOO_LARGE"
-                    Base64.encodeToString(bytes, Base64.NO_WRAP)
+                    if (bytes.size > 10 * 1024 * 1024) return@runCatching ("TOO_LARGE" to "")
+                    val safeName = resolvedName.replace(Regex("[^a-zA-Z0-9._\\-\\u4e00-\\u9fa5]"), "_")
+                    val cacheFile = File(attachmentCacheDir(), "pre_${System.currentTimeMillis()}_$safeName")
+                    cacheFile.writeBytes(bytes)
+                    trimAttachmentCache()
+                    Base64.encodeToString(bytes, Base64.NO_WRAP) to cacheFile.absolutePath
                 }.getOrNull()
             }
-            if (encoded == "TOO_LARGE") {
-                _state.update { it.copy(pendingAttachment = null) }
+            if (prepared?.first == "TOO_LARGE") {
+                _state.update { st -> st.copy(pendingAttachments = st.pendingAttachments.filterNot { it.id == attId }) }
                 showToast("单个附件不能超过 10MB")
                 return@launch
             }
-            if (encoded.isNullOrBlank()) {
-                _state.update { it.copy(pendingAttachment = null) }
+            if (prepared == null || prepared.first.isBlank()) {
+                _state.update { st -> st.copy(pendingAttachments = st.pendingAttachments.filterNot { it.id == attId }) }
                 showToast("读取文件失败")
                 return@launch
             }
+            val (encoded, cachedPath) = prepared
+            _state.update { st ->
+                st.copy(
+                    pendingAttachments = st.pendingAttachments.map { att ->
+                        if (att.id == attId) att.copy(localCachePath = cachedPath) else att
+                    }
+                )
+            }
             val uploadRes = client.uploadImageBase64(server, resolvedName, encoded)
             uploadRes.onSuccess { remotePath ->
-                _state.update {
-                    it.copy(
-                        pendingAttachment = PendingAttachment(
-                            localUri = uri.toString(),
-                            fileName = resolvedName,
-                            remotePath = remotePath,
-                            isUploading = false
-                        )
+                if (_state.value.activeServerId != targetServerId) return@onSuccess
+                _state.update { st ->
+                    st.copy(
+                        pendingAttachments = st.pendingAttachments.map { att ->
+                            if (att.id == attId) att.copy(remotePath = remotePath, localCachePath = cachedPath, isUploading = false) else att
+                        }
                     )
                 }
-                showToast("文件已上传：$resolvedName")
+                val count = _state.value.pendingAttachments.size
+                if (count > 1) {
+                    showToast("文件已添加：$resolvedName（当前共 $count 个附件）")
+                } else {
+                    showToast("文件已就绪：$resolvedName，点附件条可预览")
+                }
             }.onFailure { err ->
-                _state.update { it.copy(pendingAttachment = null) }
+                _state.update { st -> st.copy(pendingAttachments = st.pendingAttachments.filterNot { it.id == attId }) }
                 showToast(err.message ?: "文件上传失败")
             }
         }
     }
 
-    fun clearPendingAttachment() {
-        _state.update { it.copy(pendingAttachment = null) }
+    fun removePendingAttachment(id: String) {
+        _state.update { st ->
+            st.copy(pendingAttachments = st.pendingAttachments.filterNot { it.id == id })
+        }
+    }
+
+    fun clearPendingAttachments() {
+        _state.update { it.copy(pendingAttachments = emptyList()) }
     }
 
     fun attachRecordedAudio(file: File, durationSec: Int) {
@@ -1233,44 +1857,65 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             showToast("请先连接服务器再上传语音")
             return
         }
+        if (_state.value.pendingAttachments.size >= maxPendingAttachments) {
+            runCatching { file.delete() }
+            showToast("单条消息最多附带 $maxPendingAttachments 个附件，请先发送或移除部分附件")
+            return
+        }
+        val targetServerId = server.id
         val displayName = "语音_${durationSec}s.m4a"
+        // Keep recorded audio locally in attachment_cache immediately so user can tap & replay BEFORE sending!
+        val cachedVoiceFile = runCatching {
+            val dst = File(attachmentCacheDir(), "pre_${System.currentTimeMillis()}_voice_${durationSec}s.m4a")
+            if (!file.renameTo(dst)) {
+                file.copyTo(dst, overwrite = true)
+                runCatching { file.delete() }
+            }
+            dst
+        }.getOrElse { file }
+
+        val pending = PendingAttachment(
+            localUri = cachedVoiceFile.absolutePath,
+            fileName = displayName,
+            localCachePath = cachedVoiceFile.absolutePath,
+            durationSec = durationSec,
+            isUploading = true
+        )
+        val attId = pending.id
         _state.update {
-            it.copy(
-                pendingAttachment = PendingAttachment(
-                    localUri = file.absolutePath,
-                    fileName = displayName,
-                    isUploading = true
-                )
-            )
+            it.copy(pendingAttachments = it.pendingAttachments + pending)
         }
         viewModelScope.launch {
             val encoded = withContext(Dispatchers.IO) {
                 runCatching {
-                    val bytes = file.readBytes()
-                    runCatching { file.delete() }
+                    val bytes = cachedVoiceFile.readBytes()
+                    trimAttachmentCache()
                     Base64.encodeToString(bytes, Base64.NO_WRAP)
                 }.getOrNull()
             }
             if (encoded.isNullOrBlank()) {
-                _state.update { it.copy(pendingAttachment = null) }
+                _state.update { st -> st.copy(pendingAttachments = st.pendingAttachments.filterNot { it.id == attId }) }
                 showToast("读取录音文件失败")
                 return@launch
             }
             val uploadRes = client.uploadImageBase64(server, "voice_${System.currentTimeMillis() % 100000}.m4a", encoded)
             uploadRes.onSuccess { remotePath ->
-                _state.update {
-                    it.copy(
-                        pendingAttachment = PendingAttachment(
-                            localUri = file.absolutePath,
-                            fileName = displayName,
-                            remotePath = remotePath,
-                            isUploading = false
-                        )
+                if (_state.value.activeServerId != targetServerId) return@onSuccess
+                _state.update { st ->
+                    st.copy(
+                        pendingAttachments = st.pendingAttachments.map { att ->
+                            if (att.id == attId) att.copy(remotePath = remotePath, isUploading = false) else att
+                        }
                     )
                 }
-                showToast("原声语音（${durationSec}秒）已就绪，点发送即可直传 AI")
+                val count = _state.value.pendingAttachments.size
+                if (count > 1) {
+                    showToast("语音（${durationSec}s）已添加（共 $count 个附件），点语音条可试听")
+                } else {
+                    showToast("语音（${durationSec}s）已就绪，点语音条可先试听，满意再发")
+                }
             }.onFailure { err ->
-                _state.update { it.copy(pendingAttachment = null) }
+                _state.update { st -> st.copy(pendingAttachments = st.pendingAttachments.filterNot { it.id == attId }) }
                 showToast(err.message ?: "语音上传失败")
             }
         }
@@ -1370,73 +2015,276 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(terminalLines = emptyList(), terminalCommand = "") }
     }
 
-    fun sendPrompt(promptText: String) {
+    fun enqueuePrompt(promptText: String) {
         val trimmed = promptText.trim()
-        val att = _state.value.pendingAttachment
-        if ((trimmed.isEmpty() && (att == null || att.remotePath.isBlank())) || _state.value.isStreaming) return
-        if (att != null && att.isUploading) {
-            showToast("图片还在上传中，请稍候 1 秒")
+        val pending = _state.value.pendingAttachments
+        if (pending.any { it.isUploading }) {
+            showToast("还有附件正在上传中，请稍候 1 秒")
             return
         }
+        val readyAtts = pending.filter { it.remotePath.isNotBlank() }
+        if (trimmed.isEmpty() && readyAtts.isEmpty()) return
+
+        if (!_state.value.isStreaming) {
+            sendPrompt(promptText)
+            return
+        }
+        if (_state.value.queuedPrompts.size >= 5) {
+            showToast("待发队列最多 5 条，请先等前序任务完成或清理队列")
+            return
+        }
+
+        val item = QueuedPrompt(
+            text = trimmed,
+            attachments = readyAtts,
+            mode = _state.value.agentMode
+        )
+        _state.update {
+            it.copy(
+                queuedPrompts = it.queuedPrompts + item,
+                pendingAttachments = emptyList()
+            )
+        }
+        showToast("已加入待发队列（第 ${_state.value.queuedPrompts.size} 条）")
+    }
+
+    fun removeQueuedPrompt(id: String) {
+        _state.update { st ->
+            st.copy(queuedPrompts = st.queuedPrompts.filterNot { it.id == id })
+        }
+    }
+
+    fun clearQueuedPrompts() {
+        if (_state.value.queuedPrompts.isEmpty()) return
+        _state.update { it.copy(queuedPrompts = emptyList()) }
+        showToast("已清空待发队列")
+    }
+
+    fun runNextQueuedPrompt() {
+        if (_state.value.isStreaming) return
+        val next = _state.value.queuedPrompts.firstOrNull() ?: return
+        _state.update { it.copy(queuedPrompts = it.queuedPrompts.drop(1)) }
+        sendPrompt(
+            promptText = next.text,
+            preResolvedAttachments = next.attachments,
+            modeOverride = next.mode.ifBlank { null }
+        )
+    }
+
+    fun sendQueuedNow(id: String) {
+        val target = _state.value.queuedPrompts.firstOrNull { it.id == id } ?: return
+        _state.update { st ->
+            st.copy(queuedPrompts = st.queuedPrompts.filterNot { it.id == id })
+        }
+        if (_state.value.isStreaming) {
+            cancelActiveRun(silent = true)
+        }
+        sendPrompt(
+            promptText = target.text,
+            preResolvedAttachments = target.attachments,
+            modeOverride = target.mode.ifBlank { null }
+        )
+    }
+
+    fun executeApprovedPlan() {
+        setAgentMode("auto")
+        val execPrompt = "请按上面刚确认的方案开始实施改动；完成后简明总结改动文件与验证结果。"
+        if (_state.value.isStreaming) {
+            enqueuePrompt(execPrompt)
+        } else {
+            sendPrompt(execPrompt, preResolvedAttachments = emptyList(), modeOverride = "auto")
+        }
+    }
+
+    fun requestPlanRevision() {
+        setPromptDraft("基于上面的方案，我想调整：")
+    }
+
+    fun dismissCompactBanner() {
+        _state.update { it.copy(dismissedCompactBanner = true) }
+    }
+
+    fun summarizeAndStartNewConversation() {
+        if (_state.value.isStreaming) {
+            showToast("当前任务执行中，请完成后再压缩开启新对话")
+            return
+        }
+        val history = _state.value.messages.filter { it.text.isNotBlank() }
+        if (history.isEmpty()) {
+            showToast("当前对话暂无可总结内容")
+            return
+        }
+        val titleHint = _state.value.activeConversationTitle.ifBlank { "上一对话" }
+        val excerpt = buildString {
+            history.takeLast(8).forEach { m ->
+                val role = if (m.isUser) "用户" else "助手"
+                val snippet = m.text.replace(Regex("\\s+"), " ").take(420)
+                append("[$role]: $snippet\n")
+            }
+        }.trim()
+        startNewConversation()
+        val handoffPrompt = buildString {
+            append("【跨对话精炼交接】我从较长的旧对话「$titleHint」切到新对话以节省上下文额度。以下是最近几轮的核心上下文：\n\n")
+            append(excerpt)
+            append("\n\n请先用 3-5 条要点简要复述当前已完成项与待办，然后等待我发下一步指令（本轮暂不改文件）。")
+        }
+        sendPrompt(handoffPrompt, preResolvedAttachments = emptyList(), modeOverride = "plan")
+    }
+
+    private fun expandContextMentions(rawPrompt: String): String {
+        if (!rawPrompt.contains("@")) return rawPrompt
+        val notes = mutableListOf<String>()
+        if (rawPrompt.contains("@git-diff")) {
+            notes.add("- 用户引用了 @git-diff：请先执行只读命令 `git diff` 查看当前未提交改动后再回答。")
+        }
+        if (rawPrompt.contains("@git-status")) {
+            notes.add("- 用户引用了 @git-status：请先执行只读命令 `git status --short` 查看改动文件清单。")
+        }
+        if (rawPrompt.contains("@recent-vcd")) {
+            val vcd = _state.value.projectFileIndex.firstOrNull { it.endsWith(".vcd", ignoreCase = true) }
+            if (vcd != null) {
+                notes.add("- 用户引用了 @recent-vcd：对应最新仿真波形文件路径为 `$vcd`。")
+            } else {
+                notes.add("- 用户引用了 @recent-vcd：请先在项目目录查找最新的 `.vcd` 仿真波形文件。")
+            }
+        }
+        return if (notes.isEmpty()) rawPrompt else "${rawPrompt}\n\n[上下文引用补充]\n${notes.joinToString("\n")}"
+    }
+
+    fun sendPrompt(
+        promptText: String,
+        preResolvedAttachments: List<PendingAttachment>? = null,
+        modeOverride: String? = null
+    ) {
+        val trimmed = promptText.trim()
+        val atts = preResolvedAttachments ?: _state.value.pendingAttachments
+        if (atts.any { it.isUploading }) {
+            showToast("还有附件正在上传中，请稍候 1 秒")
+            return
+        }
+        val readyAtts = atts.filter { it.remotePath.isNotBlank() }
+        if ((trimmed.isEmpty() && readyAtts.isEmpty()) || _state.value.isStreaming) return
         val server = _state.value.activeServer
         if (server == null || server.baseUrl.isBlank()) {
             showToast("请先到「服务器」页配置服务器地址与密钥")
             return
         }
 
-        val effectiveDisplay = buildString {
-            if (att != null && att.remotePath.isNotBlank()) {
-                val lowerAtt = att.fileName.lowercase()
-                val tag = when {
-                    lowerAtt.endsWith(".m4a") || lowerAtt.endsWith(".mp3") || lowerAtt.endsWith(".wav") || lowerAtt.endsWith(".ogg") -> "语音附件"
-                    lowerAtt.endsWith(".jpg") || lowerAtt.endsWith(".jpeg") || lowerAtt.endsWith(".png") || lowerAtt.endsWith(".webp") -> "图片"
-                    else -> "文件"
-                }
-                append("[已附带$tag: ${att.fileName}]\n")
-            }
-            val fallbackQ = if (att != null && att.fileName.lowercase().endsWith(".m4a")) {
-                "请直接听这段语音，并按我的要求处理。"
-            } else {
-                "请查看并分析这个附件的内容。"
-            }
-            append(trimmed.ifBlank { fallbackQ })
-        }
-        val attachmentPaths = if (att != null && att.remotePath.isNotBlank()) listOf(att.remotePath) else emptyList()
-        val effectivePrompt = trimmed.ifBlank {
-            if (att != null && att.fileName.lowercase().endsWith(".m4a")) {
-                "请直接收听这段语音，并严格按我在语音里说的要求回答或执行。"
-            } else {
-                "请查看并分析这个附件的内容。"
-            }
-        }
-
-        val userMsg = ChatMessage(isUser = true, text = effectiveDisplay)
-        val assistantMsgId = java.util.UUID.randomUUID().toString()
-        val placeholder = ChatMessage(
-            id = assistantMsgId,
-            isUser = false,
-            text = "",
-            isStreaming = true
-        )
-
-        _state.update {
-            it.copy(
-                activeConversationTitle = it.activeConversationTitle.ifBlank { trimmed.ifBlank { att?.fileName ?: "新对话" }.take(28) },
-                messages = it.messages + userMsg + placeholder,
-                pendingAttachment = null,
-                isStreaming = true,
-                isReconnectingStream = false,
-                activeRunId = ""
+        val msgAttachments = readyAtts.map { att ->
+            MessageAttachment(
+                fileName = att.fileName,
+                remotePath = att.remotePath,
+                localPath = att.localCachePath
             )
         }
+        val effectiveDisplay = if (msgAttachments.isNotEmpty()) {
+            trimmed
+        } else {
+            trimmed
+        }
+        val attachmentPaths = readyAtts.map { it.remotePath }
+        // Keep prompt empty when only voice/attachments are sent so the server builds the AI instruction
+        // internally without polluting conversation titles or previews with boilerplate text!
+        val effectivePrompt = if (trimmed.isNotBlank()) expandContextMentions(trimmed) else ""
 
         val project = _state.value.activeProject
         val convId = _state.value.activeConversationId
         val convSource = _state.value.activeConversationSource
         val model = _state.value.selectedModel
-        val mode = _state.value.agentMode
+        val mode = modeOverride?.takeIf { it.isNotBlank() } ?: _state.value.agentMode
+
+        val userMsg = ChatMessage(isUser = true, text = effectiveDisplay, attachments = msgAttachments)
+        val assistantMsgId = java.util.UUID.randomUUID().toString()
+        val placeholder = ChatMessage(
+            id = assistantMsgId,
+            isUser = false,
+            text = "",
+            isStreaming = true,
+            mode = mode
+        )
+
+        _state.update {
+            it.copy(
+                activeConversationTitle = it.activeConversationTitle.ifBlank {
+                    trimmed.ifBlank { readyAtts.firstOrNull()?.fileName ?: "新对话" }.take(28)
+                },
+                messages = it.messages + userMsg + placeholder,
+                pendingAttachments = if (preResolvedAttachments == null) emptyList() else it.pendingAttachments,
+                isStreaming = true,
+                isReconnectingStream = false,
+                activeRunId = "",
+                pendingPermission = null,
+                isSubmittingPermission = false,
+                pendingElicitation = null,
+                isSubmittingElicitation = false
+            )
+        }
 
         // Start background Foreground Service so locking screen or switching apps won't drop SSE!
+        launchStreamCollector(
+            server = server,
+            project = project,
+            assistantMsgId = assistantMsgId,
+            initialRunId = ""
+        ) { onEvent ->
+            client.streamChat(
+                server = server,
+                project = project,
+                prompt = effectivePrompt,
+                conversationId = convId,
+                conversationSource = convSource,
+                model = model,
+                mode = mode,
+                attachments = attachmentPaths,
+                onEvent = onEvent
+            )
+        }
+    }
+
+    private fun reattachActiveRun(server: ServerProfile, runId: String, project: String) {
+        val assistantMsgId = java.util.UUID.randomUUID().toString()
+        val placeholder = ChatMessage(
+            id = assistantMsgId,
+            isUser = false,
+            text = "",
+            isStreaming = true,
+            meta = "已自动重连后台任务...",
+            mode = _state.value.agentMode
+        )
+        _state.update {
+            it.copy(
+                messages = it.messages + placeholder,
+                isStreaming = true,
+                isReconnectingStream = true,
+                activeRunId = runId,
+                pendingPermission = null,
+                isSubmittingPermission = false,
+                pendingElicitation = null,
+                isSubmittingElicitation = false
+            )
+        }
+        launchStreamCollector(
+            server = server,
+            project = project,
+            assistantMsgId = assistantMsgId,
+            initialRunId = runId
+        ) { onEvent ->
+            client.resumeChatStream(
+                server = server,
+                runId = runId,
+                afterSeq = 0,
+                onEvent = onEvent
+            )
+        }
+    }
+
+    private fun launchStreamCollector(
+        server: ServerProfile,
+        project: String,
+        assistantMsgId: String,
+        initialRunId: String,
+        initialStreamCall: suspend ((StreamEvent) -> Unit) -> Unit
+    ) {
         val appCtx = getApplication<Application>()
         val notifTitle = "Antigravity · ${project.ifBlank { server.name }}"
         AgentRunService.start(appCtx, notifTitle, "正在思考并执行你的指令...")
@@ -1445,10 +2293,43 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         streamJob = viewModelScope.launch {
             val stderrBuffer = StringBuilder()
             var finished = false
-            var currentRunId = ""
+            var currentRunId = initialRunId
             var lastSeq = 0
             var disconnectedReason = ""
             var canResume = false
+            val deltaLock = Any()
+            val pendingDelta = StringBuilder()
+            var flushScheduled = false
+
+            fun flushPendingDelta() {
+                synchronized(deltaLock) {
+                    flushScheduled = false
+                    if (pendingDelta.isNotEmpty()) {
+                        val chunk = pendingDelta.toString()
+                        pendingDelta.setLength(0)
+                        updateAssistantMessage(assistantMsgId) { msg ->
+                            msg.copy(text = msg.text + chunk)
+                        }
+                    }
+                }
+            }
+
+            fun enqueueTextDelta(delta: String) {
+                if (delta.isEmpty()) return
+                val shouldLaunch = synchronized(deltaLock) {
+                    pendingDelta.append(delta)
+                    if (!flushScheduled) {
+                        flushScheduled = true
+                        true
+                    } else false
+                }
+                if (shouldLaunch) {
+                    launch {
+                        delay(48L)
+                        flushPendingDelta()
+                    }
+                }
+            }
 
             fun processEvent(event: StreamEvent) {
                 if (event.seq > 0) {
@@ -1462,21 +2343,84 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     is StreamEvent.RunStarted -> {
                         currentRunId = event.runId
                         _state.update { it.copy(activeRunId = event.runId) }
+                        if (event.planSoftGuard || event.checkpointRef.isNotBlank()) {
+                            updateAssistantMessage(assistantMsgId) { msg ->
+                                msg.copy(
+                                    planSoftGuard = msg.planSoftGuard || event.planSoftGuard,
+                                    checkpointRef = event.checkpointRef.ifBlank { msg.checkpointRef },
+                                    checkpointKind = event.checkpointKind.ifBlank { msg.checkpointKind },
+                                    checkpointProject = event.checkpointProject.ifBlank { msg.checkpointProject }
+                                )
+                            }
+                        }
                     }
                     is StreamEvent.AgyEvent -> {
-                        handleAgyJsonEvent(assistantMsgId, event.json)
+                        handleAgyJsonEvent(
+                            msgId = assistantMsgId,
+                            json = event.json,
+                            onTextDelta = ::enqueueTextDelta,
+                            onFlushText = ::flushPendingDelta
+                        )
                     }
                     is StreamEvent.StderrLine -> {
                         if (stderrBuffer.length < 2000) {
                             stderrBuffer.append(event.text).append('\n')
                         }
-                    }
-                    is StreamEvent.RawLine -> {
-                        updateAssistantMessage(assistantMsgId) { msg ->
-                            msg.copy(text = msg.text + event.text + "\n")
+                        if (event.text.startsWith("[模型切换提示]")) {
+                            showToast(event.text.removePrefix("[模型切换提示]").trim())
                         }
                     }
+                    is StreamEvent.RawLine -> {
+                        enqueueTextDelta(event.text + "\n")
+                    }
+                    is StreamEvent.PermissionRequest -> {
+                        flushPendingDelta()
+                        _state.update {
+                            it.copy(
+                                pendingPermission = event.request,
+                                isSubmittingPermission = false
+                            )
+                        }
+                        val preview = event.request.command.ifBlank {
+                            event.request.targetPath.ifBlank { event.request.title }
+                        }.take(70)
+                        AgentRunService.update(appCtx, "⚠️ 需要你的审批放行", preview)
+                        AgentRunService.alertActionNeeded(appCtx, "⚠️ Antigravity 需要你放行确认", preview)
+                    }
+                    is StreamEvent.PermissionResolved -> {
+                        _state.update { st ->
+                            if (st.pendingPermission?.requestId == event.requestId) {
+                                st.copy(pendingPermission = null, isSubmittingPermission = false)
+                            } else st
+                        }
+                        AgentRunService.clearActionAlert(appCtx)
+                        AgentRunService.update(appCtx, notifTitle, "已审批，继续执行中...")
+                    }
+                    is StreamEvent.ElicitationRequest -> {
+                        flushPendingDelta()
+                        _state.update {
+                            it.copy(
+                                pendingElicitation = event.request,
+                                isSubmittingElicitation = false
+                            )
+                        }
+                        val preview = event.request.message.ifBlank {
+                            event.request.fields.firstOrNull()?.title ?: "点击选择方案继续执行"
+                        }.take(70)
+                        AgentRunService.update(appCtx, "❓ AI 需要你做选择", preview)
+                        AgentRunService.alertActionNeeded(appCtx, "❓ Antigravity 等你做选择", preview)
+                    }
+                    is StreamEvent.ElicitationResolved -> {
+                        _state.update { st ->
+                            if (st.pendingElicitation?.requestId == event.requestId) {
+                                st.copy(pendingElicitation = null, isSubmittingElicitation = false)
+                            } else st
+                        }
+                        AgentRunService.clearActionAlert(appCtx)
+                        AgentRunService.update(appCtx, notifTitle, "已收到选择，继续执行中...")
+                    }
                     is StreamEvent.Done -> {
+                        flushPendingDelta()
                         finished = true
                         if (event.conversationId.isNotBlank() || event.title.isNotBlank()) {
                             _state.update { st ->
@@ -1508,20 +2452,46 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             msg.copy(
                                 text = fallbackText,
                                 isStreaming = false,
+                                isError = event.exitCode != 0,
+                                checkpointRef = event.checkpointRef.ifBlank { msg.checkpointRef },
+                                checkpointKind = event.checkpointKind.ifBlank { msg.checkpointKind },
+                                checkpointProject = event.checkpointProject.ifBlank { msg.checkpointProject }
+                            )
+                        }
+                        _state.update {
+                            it.copy(
+                                isStreaming = false,
+                                isReconnectingStream = false,
+                                activeRunId = "",
+                                pendingPermission = null,
+                                isSubmittingPermission = false,
+                                pendingElicitation = null,
+                                isSubmittingElicitation = false
+                            )
+                        }
+                        val pendingQueueSize = _state.value.queuedPrompts.size
+                        val willAutoContinue = event.exitCode == 0 && pendingQueueSize > 0
+                        if (!willAutoContinue) {
+                            AgentRunService.finish(
+                                context = appCtx,
+                                title = if (event.exitCode == 0) "Antigravity 已完成" else "Antigravity 执行异常",
+                                detail = finalPreview,
                                 isError = event.exitCode != 0
                             )
                         }
-                        _state.update { it.copy(isStreaming = false, isReconnectingStream = false, activeRunId = "") }
-                        AgentRunService.finish(
-                            context = appCtx,
-                            title = if (event.exitCode == 0) "Antigravity 已完成" else "Antigravity 执行异常",
-                            detail = finalPreview,
-                            isError = event.exitCode != 0
-                        )
                         refreshConversations()
                         refreshProjects()
+                        if (willAutoContinue) {
+                            viewModelScope.launch {
+                                delay(120L)
+                                runNextQueuedPrompt()
+                            }
+                        } else if (event.exitCode != 0 && pendingQueueSize > 0) {
+                            showToast("上一轮执行异常，待发队列已暂停（$pendingQueueSize 条）")
+                        }
                     }
                     is StreamEvent.Error -> {
+                        flushPendingDelta()
                         finished = true
                         updateAssistantMessage(assistantMsgId) { msg ->
                             val prefix = if (msg.text.isNotBlank()) "${msg.text}\n\n" else ""
@@ -1531,7 +2501,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                 isError = true
                             )
                         }
-                        _state.update { it.copy(isStreaming = false, isReconnectingStream = false, activeRunId = "") }
+                        _state.update {
+                            it.copy(
+                                isStreaming = false,
+                                isReconnectingStream = false,
+                                activeRunId = "",
+                                pendingPermission = null,
+                                isSubmittingPermission = false,
+                                pendingElicitation = null,
+                                isSubmittingElicitation = false
+                            )
+                        }
+                        if (_state.value.queuedPrompts.isNotEmpty()) {
+                            showToast("执行出错，待发队列已暂停，可手动点击继续")
+                        }
                         AgentRunService.finish(
                             context = appCtx,
                             title = "Antigravity 执行失败",
@@ -1540,22 +2523,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     is StreamEvent.Disconnected -> {
+                        flushPendingDelta()
                         disconnectedReason = event.message
                         canResume = event.canResume
                     }
                 }
             }
 
-            client.streamChat(
-                server = server,
-                project = project,
-                prompt = effectivePrompt,
-                conversationId = convId,
-                conversationSource = convSource,
-                model = model,
-                mode = mode,
-                attachments = attachmentPaths
-            ) { event -> processEvent(event) }
+            initialStreamCall { event -> processEvent(event) }
+            flushPendingDelta()
 
             // Automatic lossless SSE reconnect if network blinked (5G/Wi-Fi switch, elevator, screen lock)
             val backoffs = listOf(1200L, 2200L, 3500L, 5000L, 7000L, 10000L)
@@ -1577,6 +2553,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             if (!finished && _state.value.isStreaming) {
+                flushPendingDelta()
                 updateAssistantMessage(assistantMsgId) { msg ->
                     val prefix = if (msg.text.isNotBlank()) "${msg.text}\n\n" else ""
                     val tip = if (currentRunId.isNotBlank()) {
@@ -1591,6 +2568,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 _state.update { it.copy(isStreaming = false, isReconnectingStream = false, activeRunId = "") }
+                if (_state.value.queuedPrompts.isNotEmpty()) {
+                    showToast("连接中断，待发队列已暂停，可稍后手动发送")
+                }
                 AgentRunService.finish(
                     context = appCtx,
                     title = "Antigravity 连接已中断",
@@ -1601,7 +2581,109 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun cancelActiveRun() {
+    fun approvePermissionOption(optionId: String) {
+        val req = _state.value.pendingPermission ?: return
+        val server = _state.value.activeServer ?: return
+        if (_state.value.isSubmittingPermission) return
+        viewModelScope.launch {
+            _state.update { it.copy(isSubmittingPermission = true) }
+            val res = client.respondToPermission(server, req.requestId, optionId = optionId, cancelled = false)
+            res.onSuccess {
+                _state.update { st ->
+                    if (st.pendingPermission?.requestId == req.requestId) {
+                        st.copy(pendingPermission = null, isSubmittingPermission = false)
+                    } else st.copy(isSubmittingPermission = false)
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(isSubmittingPermission = false) }
+                showToast("提交审批失败：${err.message}")
+            }
+        }
+    }
+
+    fun dismissPendingPermission() {
+        val req = _state.value.pendingPermission ?: return
+        val server = _state.value.activeServer ?: return
+        if (_state.value.isSubmittingPermission) return
+        val rejectOpt = req.options.firstOrNull { it.kind.equals("reject_once", ignoreCase = true) }
+            ?: req.options.firstOrNull { it.kind.contains("reject", ignoreCase = true) }
+        viewModelScope.launch {
+            _state.update { it.copy(isSubmittingPermission = true) }
+            val res = if (rejectOpt != null) {
+                client.respondToPermission(server, req.requestId, optionId = rejectOpt.optionId, cancelled = false)
+            } else {
+                client.respondToPermission(server, req.requestId, optionId = "", cancelled = true)
+            }
+            res.onSuccess {
+                _state.update { st ->
+                    if (st.pendingPermission?.requestId == req.requestId) {
+                        st.copy(pendingPermission = null, isSubmittingPermission = false)
+                    } else st.copy(isSubmittingPermission = false)
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(isSubmittingPermission = false) }
+                showToast("拒绝操作失败：${err.message}")
+            }
+        }
+    }
+
+    fun submitElicitation(answers: JSONObject) {
+        val req = _state.value.pendingElicitation ?: return
+        val server = _state.value.activeServer ?: return
+        if (_state.value.isSubmittingElicitation) return
+        viewModelScope.launch {
+            _state.update { it.copy(isSubmittingElicitation = true) }
+            val res = client.respondToElicitation(server, req.requestId, action = "accept", content = answers)
+            res.onSuccess {
+                _state.update { st ->
+                    if (st.pendingElicitation?.requestId == req.requestId) {
+                        st.copy(pendingElicitation = null, isSubmittingElicitation = false)
+                    } else st.copy(isSubmittingElicitation = false)
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(isSubmittingElicitation = false) }
+                showToast("提交选择失败：${err.message}")
+            }
+        }
+    }
+
+    fun dismissElicitation(decline: Boolean = false) {
+        val req = _state.value.pendingElicitation ?: return
+        val server = _state.value.activeServer ?: return
+        if (_state.value.isSubmittingElicitation) return
+        viewModelScope.launch {
+            _state.update { it.copy(isSubmittingElicitation = true) }
+            val res = client.respondToElicitation(
+                server = server,
+                requestId = req.requestId,
+                action = if (decline) "decline" else "cancel",
+                content = null
+            )
+            res.onSuccess {
+                _state.update { st ->
+                    if (st.pendingElicitation?.requestId == req.requestId) {
+                        st.copy(pendingElicitation = null, isSubmittingElicitation = false)
+                    } else st.copy(isSubmittingElicitation = false)
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(isSubmittingElicitation = false) }
+                showToast("跳过选择失败：${err.message}")
+            }
+        }
+    }
+
+    fun submitLocalChoicePrompt(formattedReply: String, fallbackReqId: String) {
+        _state.update { it.copy(dismissedLocalElicitationId = fallbackReqId) }
+        if (formattedReply.isNotBlank()) {
+            sendPrompt(formattedReply)
+        }
+    }
+
+    fun dismissLocalChoicePrompt(fallbackReqId: String) {
+        _state.update { it.copy(dismissedLocalElicitationId = fallbackReqId) }
+    }
+
+    fun cancelActiveRun(silent: Boolean = false) {
         val runId = _state.value.activeRunId
         val server = _state.value.activeServer
         if (runId.isNotBlank() && server != null) {
@@ -1614,13 +2696,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { st ->
             st.copy(
                 isStreaming = false,
+                isReconnectingStream = false,
                 activeRunId = "",
+                pendingPermission = null,
+                isSubmittingPermission = false,
+                pendingElicitation = null,
+                isSubmittingElicitation = false,
                 messages = st.messages.map { m ->
                     if (m.isStreaming) m.copy(isStreaming = false, meta = "已手动停止") else m
                 }
             )
         }
-        showToast("已中止当前任务")
+        if (!silent) {
+            val qSize = _state.value.queuedPrompts.size
+            showToast(if (qSize > 0) "已中止当前任务（待发队列 $qSize 条已暂停）" else "已中止当前任务")
+        }
     }
 
     private fun updateAssistantMessage(msgId: String, transform: (ChatMessage) -> ChatMessage) {
@@ -1631,7 +2721,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun handleAgyJsonEvent(msgId: String, json: JSONObject) {
+    private fun handleAgyJsonEvent(
+        msgId: String,
+        json: JSONObject,
+        onTextDelta: ((String) -> Unit)? = null,
+        onFlushText: (() -> Unit)? = null
+    ) {
         when (json.optString("event")) {
             "init" -> {
                 val cid = json.optString("conversation_id")
@@ -1654,17 +2749,35 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (stepType == "agent_response") {
                     val delta = su.optString("text_delta", "")
                     if (delta.isNotEmpty()) {
-                        updateAssistantMessage(msgId) { msg ->
-                            msg.copy(text = msg.text + delta)
+                        if (onTextDelta != null) {
+                            onTextDelta(delta)
+                        } else {
+                            updateAssistantMessage(msgId) { msg ->
+                                msg.copy(text = msg.text + delta)
+                            }
                         }
                     }
                 } else if (stepType == "tool") {
+                    onFlushText?.invoke()
                     val toolName = su.optString("tool_name", "tool")
                     val toolInfo = su.optJSONObject("tool_info")
+                    val params = toolInfo?.optJSONObject("parameters")
                     val summary = buildToolSummary(toolName, toolInfo)
-                    val output = toolInfo?.optString("output", "")?.take(1200) ?: ""
+                    val output = toolInfo?.optString("output", "")?.take(1600) ?: ""
                     val errObj = toolInfo?.optJSONObject("error")
                     val errText = errObj?.optString("message", "") ?: ""
+                    val (addedL, removedL, diffPreview) = extractToolDiffMeta(toolName, params)
+                    val targetPath = params?.optString("Path")?.ifBlank {
+                        params.optString("TargetFile").ifBlank { params.optString("AbsolutePath") }
+                    } ?: ""
+                    val commandLine = if (toolName.equals("run_command", ignoreCase = true)) {
+                        params?.optString("CommandLine") ?: ""
+                    } else ""
+                    val parsedExitCode = if (toolInfo != null && toolInfo.has("exit_code") && !toolInfo.isNull("exit_code")) {
+                        toolInfo.optInt("exit_code")
+                    } else {
+                        Regex("""Command exited with code (-?\d+)""").find(output)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    }
 
                     val trace = ToolTrace(
                         stepIndex = stepIndex,
@@ -1672,7 +2785,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         state = stateStr,
                         summary = summary,
                         output = output,
-                        error = errText
+                        error = errText,
+                        addedLines = addedL,
+                        removedLines = removedL,
+                        diffPreview = diffPreview,
+                        targetPath = targetPath,
+                        commandLine = commandLine,
+                        exitCode = parsedExitCode
                     )
                     updateAssistantMessage(msgId) { msg ->
                         val updated = msg.tools.toMutableList()
@@ -1691,6 +2810,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             "result" -> {
+                onFlushText?.invoke()
                 val res = json.optJSONObject("result") ?: return
                 val cid = res.optString("conversation_id")
                 val isBranch = _state.value.activeConversationSource == "branch" || _state.value.activeConversationId.startsWith("branch_")
@@ -1715,6 +2835,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
+                if (totalTokens > 0) {
+                    _state.update { st ->
+                        // totalTokens reflects current context window size for this turn (not incremental delta)
+                        st.copy(conversationTotalTokens = maxOf(st.conversationTotalTokens, totalTokens))
+                    }
+                }
+
                 updateAssistantMessage(msgId) { msg ->
                     val resolvedText = when {
                         errorMsg.isNotBlank() -> "${msg.text}\n\n❌ $errorMsg".trim()
@@ -1725,11 +2852,97 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         text = resolvedText,
                         isStreaming = false,
                         isError = errorMsg.isNotBlank() || (status != "SUCCESS" && status.isNotBlank()),
-                        meta = metaText
+                        meta = metaText,
+                        tokenCount = if (totalTokens > 0) totalTokens else msg.tokenCount
                     )
                 }
             }
         }
+    }
+
+    private fun extractToolDiffMeta(toolName: String, params: JSONObject?): Triple<Int, Int, String> {
+        if (params == null) return Triple(0, 0, "")
+        val low = toolName.lowercase()
+        if (low !in setOf("edit_file", "write_file", "replace_file_content", "multi_replace_file_content", "write_to_file")) {
+            return Triple(0, 0, "")
+        }
+
+        if (low == "write_file" || low == "write_to_file") {
+            val content = params.optString("Content").ifBlank { params.optString("CodeContent") }
+            if (content.isBlank()) return Triple(0, 0, "")
+            val lines = content.lines()
+            val preview = buildString {
+                lines.take(36).forEach { append("+").append(it).append('\n') }
+                if (lines.size > 36) append("... (+${lines.size - 36} 行)")
+            }.trimEnd().take(2400)
+            return Triple(lines.size, 0, preview)
+        }
+
+        val pairs = mutableListOf<Pair<String, String>>()
+        when (low) {
+            "edit_file" -> {
+                val edits = params.optJSONArray("Edits")
+                if (edits != null && edits.length() > 0) {
+                    for (i in 0 until minOf(edits.length(), 6)) {
+                        val ed = edits.optJSONObject(i) ?: continue
+                        pairs.add(ed.optString("Target") to ed.optString("Replacement"))
+                    }
+                } else if (params.has("Target") || params.has("Replacement")) {
+                    pairs.add(params.optString("Target") to params.optString("Replacement"))
+                }
+            }
+            "replace_file_content" -> {
+                pairs.add(params.optString("TargetContent") to params.optString("ReplacementContent"))
+            }
+            "multi_replace_file_content" -> {
+                val chunks = params.optJSONArray("ReplacementChunks")
+                if (chunks != null) {
+                    for (i in 0 until minOf(chunks.length(), 6)) {
+                        val ch = chunks.optJSONObject(i) ?: continue
+                        pairs.add(ch.optString("TargetContent") to ch.optString("ReplacementContent"))
+                    }
+                }
+            }
+        }
+        if (pairs.isEmpty()) return Triple(0, 0, "")
+
+        var added = 0
+        var removed = 0
+        val outLines = mutableListOf<String>()
+        for ((oldText, newText) in pairs) {
+            val oldLines = if (oldText.isEmpty()) emptyList() else oldText.lines()
+            val newLines = if (newText.isEmpty()) emptyList() else newText.lines()
+            // Trim common prefix & suffix lines to keep mobile inline diff super crisp
+            var prefix = 0
+            while (prefix < oldLines.size && prefix < newLines.size && oldLines[prefix] == newLines[prefix]) {
+                prefix++
+            }
+            var suffix = 0
+            while (
+                suffix < (oldLines.size - prefix) &&
+                suffix < (newLines.size - prefix) &&
+                oldLines[oldLines.size - 1 - suffix] == newLines[newLines.size - 1 - suffix]
+            ) {
+                suffix++
+            }
+            val delSlice = oldLines.subList(prefix, oldLines.size - suffix)
+            val addSlice = newLines.subList(prefix, newLines.size - suffix)
+            if (prefix > 0) outLines.add(" ${oldLines[prefix - 1]}")
+            delSlice.forEach {
+                removed++
+                outLines.add("-$it")
+            }
+            addSlice.forEach {
+                added++
+                outLines.add("+$it")
+            }
+            if (suffix > 0) outLines.add(" ${oldLines[oldLines.size - suffix]}")
+        }
+        val preview = buildString {
+            outLines.take(64).forEach { append(it).append('\n') }
+            if (outLines.size > 64) append("... (其余 ${outLines.size - 64} 行已折叠)")
+        }.trimEnd().take(2400)
+        return Triple(added, removed, preview)
     }
 
     private fun buildToolSummary(toolName: String, toolInfo: JSONObject?): String {

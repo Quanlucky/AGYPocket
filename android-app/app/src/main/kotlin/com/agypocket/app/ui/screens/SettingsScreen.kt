@@ -44,6 +44,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -59,6 +60,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -98,6 +100,7 @@ import com.agypocket.app.ui.theme.TextSecondary
 import com.agypocket.app.ui.theme.TextTertiary
 import com.agypocket.app.ui.theme.WarningAmber
 import com.agypocket.app.ui.theme.WarningAmberSoft
+import java.util.Locale
 
 @Composable
 fun SettingsScreen(
@@ -115,6 +118,8 @@ fun SettingsScreen(
     onDismissLoginChallenge: () -> Unit,
     onDeleteAccount: (String) -> Unit,
     onTriggerManualSync: () -> Unit,
+    onRefreshServerCache: () -> Unit,
+    onCleanServerCache: (Int) -> Unit,
     onToggleBlockGitPush: (Boolean) -> Unit,
     onModeChange: (String) -> Unit,
     onOpenServersPage: () -> Unit,
@@ -124,6 +129,8 @@ fun SettingsScreen(
     val theme = state.themeConfig
     var showFontPicker by remember { mutableStateOf(false) }
     var themeExpanded by remember { mutableStateOf(false) }
+    var showCleanCacheDialog by remember { mutableStateOf(false) }
+    var selectedCleanDays by remember { mutableIntStateOf(30) }
 
     Column(
         modifier = Modifier
@@ -160,7 +167,7 @@ fun SettingsScreen(
             Text("设置", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
         }
 
-        if (state.isBusyAccountOp || state.isSyncingNow) {
+        if (state.isBusyAccountOp || state.isSyncingNow || state.isCleaningServerCache) {
             LinearProgressIndicator(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 color = PrimaryBlue
@@ -172,6 +179,17 @@ fun SettingsScreen(
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // ===== Section: 连接与账号 =====
+            item {
+                Text(
+                    text = "连接与账号",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextTertiary,
+                    modifier = Modifier.padding(start = 6.dp, top = 4.dp)
+                )
+            }
+
             // ===== 1. Google Account & Connected Node (Most Important First) =====
             item {
                 LiquidGlassSurface(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
@@ -315,7 +333,186 @@ fun SettingsScreen(
                 }
             }
 
-            // ===== 2. Appearance & Typography (1-Tap Font Row + Collapsible Liquid Glass Theme) =====
+            // ===== Section: 工作流与同步 =====
+            item {
+                Text(
+                    text = "工作流与同步",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextTertiary,
+                    modifier = Modifier.padding(start = 6.dp, top = 4.dp)
+                )
+            }
+
+            // ===== 2. Execution Mode & Safety Guard =====
+            item {
+                LiquidGlassSurface(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("执行与安全偏好", fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("默认执行模式", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf("auto" to "Auto", "accept-edits" to "Edit", "plan" to "Plan").forEach { (key, label) ->
+                                    val active = state.agentMode == key
+                                    Surface(
+                                        color = if (active) SolidBlueButton else BgLight.copy(alpha = 0.75f),
+                                        shape = RoundedCornerShape(50),
+                                        border = if (active) null else BorderStroke(1.dp, BorderHairline),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(50))
+                                            .clickable { onModeChange(key) }
+                                    ) {
+                                        Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                            Text(
+                                                text = label,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = if (active) Color.White else TextPrimary
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = BorderHairline.copy(alpha = 0.6f))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                Icon(AppIcons.ShieldLock, contentDescription = null, tint = PrimaryBlue, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Column {
+                                    Text("禁止手机端 Git Push", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                                    Text("将 Git 推送操作保留给桌面电脑端，防误推仓库", fontSize = 11.sp, color = TextSecondary)
+                                }
+                            }
+                            Switch(
+                                checked = state.blockPhoneGitPush,
+                                onCheckedChange = onToggleBlockGitPush,
+                                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = SolidBlueButton)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // ===== 3. Syncthing & Cloud Markdown Handoff =====
+            item {
+                val sync = state.syncStatus
+                LiquidGlassSurface(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("自动同步与云端交接笔记", fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+                                Text("交接文档独立存在 .agy-sync，不碰 Git 仓库", fontSize = 11.5.sp, color = TextSecondary)
+                            }
+                            Surface(
+                                color = if (sync.syncthingActive) SuccessGreenSoft else SurfaceMuted,
+                                shape = RoundedCornerShape(50)
+                            ) {
+                                Text(
+                                    text = if (sync.syncthingActive) "Syncthing 运行中" else "待配置",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (sync.syncthingActive) SuccessGreen else TextSecondary,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+
+                        if (sync.ok) {
+                            Surface(color = BgLight.copy(alpha = 0.72f), shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                                Column(modifier = Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text("桌面端镜像对话：${sync.desktopMirrorConvs} 条", fontSize = 12.sp, color = TextPrimary)
+                                    Text("云端交接 Markdown 笔记：${sync.cloudNotesCount} 份", fontSize = 12.sp, color = TextPrimary)
+                                    Text(
+                                        text = "路径：.agy-sync/cloud_notes/",
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = TextTertiary
+                                    )
+                                }
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = onTriggerManualSync,
+                            enabled = !state.isSyncingNow,
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, BorderHairline),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(AppIcons.Refresh, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("立即手动触发同步 / 导出交接笔记", fontSize = 12.5.sp, color = TextPrimary)
+                        }
+
+                        HorizontalDivider(color = BorderHairline.copy(alpha = 0.55f))
+
+                        // Manual Server Cache Cleanup Row (PC files are NEVER deleted)
+                        val cacheStats = state.serverCacheStats
+                        val cacheSummaryText = when {
+                            state.isLoadingServerCache -> "统计中..."
+                            cacheStats.ok -> "${formatCacheBytes(cacheStats.totalBytes)} · ${cacheStats.totalCount} 项"
+                            else -> "点击选择范围"
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(BgLight.copy(alpha = 0.72f))
+                                .clickable(enabled = state.activeServer != null && !state.isCleaningServerCache) {
+                                    onRefreshServerCache()
+                                    showCleanCacheDialog = true
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text("手动清理服务器缓存", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                                Text(
+                                    text = "按时间范围清理当前节点附件与日志，不删电脑端文件",
+                                    fontSize = 11.sp,
+                                    color = TextSecondary
+                                )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = cacheSummaryText,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = PrimaryBlue
+                                )
+                                Text("›", fontSize = 15.sp, color = TextSecondary)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ===== Section: 外观与阅读 =====
+            item {
+                Text(
+                    text = "外观与阅读",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextTertiary,
+                    modifier = Modifier.padding(start = 6.dp, top = 4.dp)
+                )
+            }
+
+            // ===== 4. Appearance & Typography (Theme First, Font & Size Below) =====
             item {
                 val activePresetName = remember(theme.presetId) {
                     LiquidPresets.firstOrNull { it.id == theme.presetId }?.name ?: "晨雾冰蓝"
@@ -329,36 +526,7 @@ fun SettingsScreen(
 
                 LiquidGlassSurface(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        // Direct 1-tap Font & Size Entry (always visible without unfolding theme!)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .clickable { showFontPicker = true }
-                                .padding(vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("字体与字号", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
-                                Text("系统精选字体与导入 .ttf / .otf 本地字体", fontSize = 11.5.sp, color = TextSecondary)
-                            }
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(
-                                    text = "$fontShort · ${(theme.fontScale * 100).toInt()}%",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = PrimaryBlue,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text("›", fontSize = 15.sp, color = TextSecondary)
-                            }
-                        }
-
-                        HorizontalDivider(color = BorderHairline.copy(alpha = 0.55f))
-
-                        // Collapsible Liquid Glass Theme Header (collapsed by default!)
+                        // Collapsible Liquid Glass Theme Header (collapsed by default)
                         Column {
                             Row(
                                 modifier = Modifier
@@ -494,124 +662,48 @@ fun SettingsScreen(
                                 }
                             }
                         }
-                    }
-                }
-            }
 
-            // ===== 3. Execution Mode & Safety Guard =====
-            item {
-                LiquidGlassSurface(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("执行与安全偏好", fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+                        HorizontalDivider(color = BorderHairline.copy(alpha = 0.55f))
 
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("默认执行模式", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                listOf("auto" to "Auto", "accept-edits" to "Edit", "plan" to "Plan").forEach { (key, label) ->
-                                    val active = state.agentMode == key
-                                    Surface(
-                                        color = if (active) SolidBlueButton else BgLight.copy(alpha = 0.75f),
-                                        shape = RoundedCornerShape(50),
-                                        border = if (active) null else BorderStroke(1.dp, BorderHairline),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(50))
-                                            .clickable { onModeChange(key) }
-                                    ) {
-                                        Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                                            Text(
-                                                text = label,
-                                                fontSize = 12.5.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                color = if (active) Color.White else TextPrimary
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        HorizontalDivider(color = BorderHairline.copy(alpha = 0.6f))
-
+                        // 1-tap Font & Size Entry below theme controls
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { showFontPicker = true }
+                                .padding(vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                                Icon(AppIcons.ShieldLock, contentDescription = null, tint = PrimaryBlue, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(8.dp))
-                                Column {
-                                    Text("禁止手机端 Git Push", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
-                                    Text("将 Git 推送操作保留给桌面电脑端，防误推仓库", fontSize = 11.sp, color = TextSecondary)
-                                }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("字体与字号", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+                                Text("系统精选字体与导入 .ttf / .otf 本地字体", fontSize = 11.5.sp, color = TextSecondary)
                             }
-                            Switch(
-                                checked = state.blockPhoneGitPush,
-                                onCheckedChange = onToggleBlockGitPush,
-                                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = SolidBlueButton)
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "$fontShort · ${(theme.fontScale * 100).toInt()}%",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = PrimaryBlue,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text("›", fontSize = 15.sp, color = TextSecondary)
+                            }
                         }
                     }
                 }
             }
 
-            // ===== 4. Syncthing & Cloud Markdown Handoff =====
+            // ===== Section: 关于 =====
             item {
-                val sync = state.syncStatus
-                LiquidGlassSurface(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("自动同步与云端交接笔记", fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
-                                Text("交接文档独立存在 .agy-sync，不碰 Git 仓库", fontSize = 11.5.sp, color = TextSecondary)
-                            }
-                            Surface(
-                                color = if (sync.syncthingActive) SuccessGreenSoft else SurfaceMuted,
-                                shape = RoundedCornerShape(50)
-                            ) {
-                                Text(
-                                    text = if (sync.syncthingActive) "Syncthing 运行中" else "待配置",
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = if (sync.syncthingActive) SuccessGreen else TextSecondary,
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
-                                )
-                            }
-                        }
-
-                        if (sync.ok) {
-                            Surface(color = BgLight.copy(alpha = 0.72f), shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                                Column(modifier = Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                    Text("桌面端镜像对话：${sync.desktopMirrorConvs} 条", fontSize = 12.sp, color = TextPrimary)
-                                    Text("云端交接 Markdown 笔记：${sync.cloudNotesCount} 份", fontSize = 12.sp, color = TextPrimary)
-                                    Text(
-                                        text = "路径：.agy-sync/cloud_notes/",
-                                        fontSize = 11.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = TextTertiary
-                                    )
-                                }
-                            }
-                        }
-
-                        OutlinedButton(
-                            onClick = onTriggerManualSync,
-                            enabled = !state.isSyncingNow,
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, BorderHairline),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Icon(AppIcons.Refresh, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("立即手动触发同步 / 导出交接笔记", fontSize = 12.5.sp, color = TextPrimary)
-                        }
-                    }
-                }
+                Text(
+                    text = "关于",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextTertiary,
+                    modifier = Modifier.padding(start = 6.dp, top = 4.dp)
+                )
             }
 
             // ===== 5. Open-Source About & GitHub Repository Card =====
@@ -739,6 +831,133 @@ fun SettingsScreen(
         )
     }
 
+    if (showCleanCacheDialog) {
+        val cache = state.serverCacheStats
+        val serverLabel = state.activeServer?.name ?: "当前节点"
+        val rangeOptions = listOf(
+            90 to "90 天以前",
+            30 to "30 天以前",
+            7 to "7 天以前",
+            0 to "全部缓存"
+        )
+        val selectedBucket = cache.buckets[selectedCleanDays]
+        val canClean = cache.ok && !state.isCleaningServerCache && (selectedBucket == null || selectedBucket.count > 0)
+
+        AlertDialog(
+            onDismissRequest = { if (!state.isCleaningServerCache) showCleanCacheDialog = false },
+            containerColor = SurfaceWhite,
+            shape = RoundedCornerShape(24.dp),
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("清理服务器缓存", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = TextPrimary)
+                    if (state.isLoadingServerCache) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = PrimaryBlue)
+                    } else {
+                        IconButton(onClick = onRefreshServerCache, modifier = Modifier.size(28.dp)) {
+                            Icon(AppIcons.Refresh, contentDescription = "刷新统计", tint = PrimaryBlue, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = if (cache.ok) {
+                            "当前节点：$serverLabel（附件 ${cache.uploadsCount} 个 / 日志 ${cache.runsCount} 个，共 ${formatCacheBytes(cache.totalBytes)}）"
+                        } else {
+                            cache.error ?: "正在读取当前节点缓存统计..."
+                        },
+                        fontSize = 12.sp,
+                        color = if (!cache.ok && !cache.error.isNullOrBlank()) WarningAmber else TextSecondary
+                    )
+
+                    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        rangeOptions.forEach { (days, label) ->
+                            val active = selectedCleanDays == days
+                            val bucket = cache.buckets[days]
+                            val detailText = when {
+                                bucket != null -> "${bucket.count} 个 · ${formatCacheBytes(bucket.bytes)}"
+                                state.isLoadingServerCache -> "..."
+                                else -> "待统计"
+                            }
+                            Surface(
+                                color = if (active) PrimaryBlueSoft.copy(alpha = 0.85f) else BgLight.copy(alpha = 0.75f),
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, if (active) PrimaryBlue else BorderHairline),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable { selectedCleanDays = days }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(16.dp)
+                                                .clip(CircleShape)
+                                                .border(
+                                                    width = if (active) 5.dp else 1.5.dp,
+                                                    color = if (active) PrimaryBlue else TextTertiary,
+                                                    shape = CircleShape
+                                                )
+                                        )
+                                        Text(
+                                            text = label,
+                                            fontSize = 13.sp,
+                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                            color = if (active) PrimaryBlue else TextPrimary
+                                        )
+                                    }
+                                    Text(
+                                        text = detailText,
+                                        fontSize = 11.5.sp,
+                                        color = if (active) PrimaryBlue else TextSecondary,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "仅清理当前服务器上的上传附件与历史任务日志，不删对话记录，也不影响电脑端文件。",
+                        fontSize = 11.sp,
+                        color = TextTertiary
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = canClean,
+                    onClick = {
+                        onCleanServerCache(selectedCleanDays)
+                        showCleanCacheDialog = false
+                    }
+                ) {
+                    Text(
+                        text = if (state.isCleaningServerCache) "清理中..." else "立即清理",
+                        fontWeight = FontWeight.Bold,
+                        color = if (canClean) PrimaryBlue else TextTertiary
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !state.isCleaningServerCache,
+                    onClick = { showCleanCacheDialog = false }
+                ) { Text("取消", color = TextSecondary) }
+            }
+        )
+    }
+
     if (showFontPicker) {
         FontPickerDialog(
             selectedFontKey = theme.fontFamilyKey,
@@ -778,4 +997,11 @@ private fun ThemeSliderRow(
             modifier = Modifier.height(32.dp)
         )
     }
+}
+
+private fun formatCacheBytes(bytes: Long): String = when {
+    bytes >= 1024L * 1024L * 1024L -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+    bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    bytes >= 1024L -> "${bytes / 1024L} KB"
+    else -> "${bytes} B"
 }

@@ -4,15 +4,26 @@ import com.agypocket.app.model.AccountProfile
 import com.agypocket.app.model.AccountsState
 import com.agypocket.app.model.ChatMessage
 import com.agypocket.app.model.ConversationItem
+import com.agypocket.app.model.ElicitationField
+import com.agypocket.app.model.ElicitationOption
 import com.agypocket.app.model.FileEntry
 import com.agypocket.app.model.GitBranchesInfo
+import com.agypocket.app.model.GitChangeFile
+import com.agypocket.app.model.GitChangesPreview
 import com.agypocket.app.model.GitCommitItem
 import com.agypocket.app.model.GitStatusInfo
 import com.agypocket.app.model.LoginChallenge
+import com.agypocket.app.model.MessageAttachment
+import com.agypocket.app.model.PendingElicitationRequest
+import com.agypocket.app.model.PendingPermissionRequest
+import com.agypocket.app.model.PermissionOptionItem
 import com.agypocket.app.model.ProjectItem
 import com.agypocket.app.model.QuotaBucket
 import com.agypocket.app.model.QuotaGroup
 import com.agypocket.app.model.SearchHit
+import com.agypocket.app.model.ServerCacheBucket
+import com.agypocket.app.model.ServerCacheCleanResult
+import com.agypocket.app.model.ServerCacheStats
 import com.agypocket.app.model.ServerInfo
 import com.agypocket.app.model.ServerProfile
 import com.agypocket.app.model.SyncStatusInfo
@@ -21,15 +32,21 @@ import com.agypocket.app.model.UsageInfo
 import com.agypocket.app.model.VcdChange
 import com.agypocket.app.model.VcdSignal
 import com.agypocket.app.model.VcdWaveformData
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -46,7 +63,15 @@ import javax.net.ssl.X509TrustManager
 sealed class StreamEvent {
     abstract val seq: Int
 
-    data class RunStarted(val runId: String, override val seq: Int = 0) : StreamEvent()
+    data class RunStarted(
+        val runId: String,
+        val mode: String = "",
+        val planSoftGuard: Boolean = false,
+        val checkpointRef: String = "",
+        val checkpointKind: String = "",
+        val checkpointProject: String = "",
+        override val seq: Int = 0
+    ) : StreamEvent()
     data class AgyEvent(val json: JSONObject, override val seq: Int = 0) : StreamEvent()
     data class StderrLine(val text: String, override val seq: Int = 0) : StreamEvent()
     data class RawLine(val text: String, override val seq: Int = 0) : StreamEvent()
@@ -55,11 +80,34 @@ sealed class StreamEvent {
         val conversationId: String,
         val stderrSummary: String,
         val title: String = "",
+        val checkpointRef: String = "",
+        val checkpointKind: String = "",
+        val checkpointProject: String = "",
         override val seq: Int = 0
     ) : StreamEvent()
     data class Error(val message: String, override val seq: Int = 0) : StreamEvent()
     data class Disconnected(val message: String, val canResume: Boolean = true, override val seq: Int = 0) : StreamEvent()
+    data class PermissionRequest(val request: PendingPermissionRequest, override val seq: Int = 0) : StreamEvent()
+    data class PermissionResolved(
+        val requestId: String,
+        val optionId: String = "",
+        val cancelled: Boolean = false,
+        override val seq: Int = 0
+    ) : StreamEvent()
+    data class ElicitationRequest(val request: PendingElicitationRequest, override val seq: Int = 0) : StreamEvent()
+    data class ElicitationResolved(
+        val requestId: String,
+        val action: String = "",
+        override val seq: Int = 0
+    ) : StreamEvent()
 }
+
+data class ActiveRunSummary(
+    val runId: String,
+    val conversationId: String,
+    val project: String,
+    val done: Boolean
+)
 
 class GatewayClient {
 
@@ -215,6 +263,7 @@ class GatewayClient {
                 verilatorInstalled = json.optBoolean("verilator_installed", false),
                 tlsEnabled = json.optBoolean("tls_enabled", false),
                 tlsFingerprint = json.optString("tls_fingerprint", ""),
+                allowGitPush = json.optBoolean("allow_git_push", false),
                 ramUsedMb = if (json.isNull("ram_used_mb")) null else json.optDouble("ram_used_mb"),
                 ramTotalMb = if (json.isNull("ram_total_mb")) null else json.optDouble("ram_total_mb"),
                 swapUsedMb = if (json.isNull("swap_used_mb")) null else json.optDouble("swap_used_mb"),
@@ -486,13 +535,17 @@ class GatewayClient {
         server: ServerProfile,
         parentConversationId: String,
         project: String,
-        title: String
+        title: String,
+        mode: String = "branch",
+        upToMessageId: String = ""
     ): Result<Pair<ConversationItem, List<ChatMessage>>> = withContext(Dispatchers.IO) {
         runCatching {
             val payload = JSONObject()
                 .put("parent_conversation_id", parentConversationId)
                 .put("project", project)
                 .put("title", title)
+                .put("mode", mode)
+                .put("up_to_message_id", upToMessageId)
             val (code, json) = requestJson(server, "/api/conversations/fork", "POST", payload, readTimeoutMs = 15000)
             if (code == 404) throw IllegalStateException("服务器网关未升级到 v2.1，请先更新 server.py")
             if (code !in 200..299 || !json.optBoolean("ok", false)) {
@@ -580,10 +633,94 @@ class GatewayClient {
             }
         }
 
-    suspend fun gitPush(server: ServerProfile, project: String, message: String): Result<String> =
+    suspend fun fetchProjectFileIndex(server: ServerProfile, project: String): Result<List<String>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val (code, json) = requestJson(server, "/api/projects/${encodeSegment(project)}/files", readTimeoutMs = 10000)
+                if (code !in 200..299) {
+                    throw IllegalStateException(json.optString("error", "获取项目文件索引失败"))
+                }
+                val arr = json.optJSONArray("files")
+                if (arr != null) {
+                    (0 until arr.length()).mapNotNull { i ->
+                        arr.optJSONObject(i)?.optString("path")?.takeIf { it.isNotBlank() }
+                    }
+                } else {
+                    val entries = json.optJSONArray("entries")
+                    if (entries == null) emptyList() else (0 until entries.length()).mapNotNull { i ->
+                        entries.optJSONObject(i)?.optString("path")?.takeIf { it.isNotBlank() }
+                    }
+                }
+            }
+        }
+
+    suspend fun fetchGitChanges(server: ServerProfile, project: String): Result<GitChangesPreview> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val (code, json) = requestJson(server, "/api/projects/${encodeSegment(project)}/git/changes", readTimeoutMs = 12000)
+                if (code == 404) {
+                    throw IllegalStateException("服务器网关版本较旧，请先更新 server.py")
+                }
+                if (code !in 200..299 || !json.optBoolean("ok", false)) {
+                    throw IllegalStateException(json.optString("error", "获取待提交文件列表失败"))
+                }
+                val arr = json.optJSONArray("files")
+                val files = if (arr == null) emptyList() else (0 until arr.length()).map { i ->
+                    val o = arr.getJSONObject(i)
+                    GitChangeFile(
+                        path = o.optString("path"),
+                        status = o.optString("status", "M"),
+                        ignoredSyncFile = o.optBoolean("ignored_sync_file", false),
+                        selectedDefault = o.optBoolean("selected_default", true)
+                    )
+                }
+                GitChangesPreview(
+                    branch = json.optString("branch"),
+                    allowGitPush = json.optBoolean("allow_git_push", false),
+                    files = files
+                )
+            }
+        }
+
+    suspend fun restoreGitCheckpoint(
+        server: ServerProfile,
+        project: String,
+        ref: String,
+        kind: String = "stash"
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject()
+                .put("ref", ref)
+                .put("kind", kind)
+            val (code, json) = requestJson(
+                server,
+                "/api/projects/${encodeSegment(project)}/git/checkpoint/restore",
+                "POST",
+                payload,
+                readTimeoutMs = 30000
+            )
+            if (code == 404) throw IllegalStateException("服务器网关版本较旧，请先更新 server.py 再回滚代码")
+            if (code !in 200..299 || !json.optBoolean("ok", false)) {
+                throw IllegalStateException(json.optString("error", "回滚快照失败"))
+            }
+            json.optString("output").ifBlank { "已恢复到快照 ${ref.take(8)}" }
+        }
+    }
+
+    suspend fun gitPush(
+        server: ServerProfile,
+        project: String,
+        message: String,
+        selectedFiles: List<String>? = null
+    ): Result<String> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val payload = JSONObject().put("message", message)
+                if (selectedFiles != null) {
+                    val arr = JSONArray()
+                    selectedFiles.forEach { arr.put(it) }
+                    payload.put("files", arr)
+                }
                 val (code, json) = requestJson(
                     server,
                     "/api/projects/${encodeSegment(project)}/git/push",
@@ -669,17 +806,32 @@ class GatewayClient {
                             state = t.optString("state", "DONE"),
                             summary = t.optString("summary", ""),
                             output = t.optString("output", ""),
-                            error = t.optString("error", "")
+                            error = t.optString("error", ""),
+                            addedLines = t.optInt("added_lines", 0),
+                            removedLines = t.optInt("removed_lines", 0),
+                            diffPreview = t.optString("diff_preview", "")
                         )
+                    }
+                    val attArr = o.optJSONArray("attachments")
+                    val attachments = if (attArr == null) emptyList() else (0 until attArr.length()).mapNotNull { j ->
+                        val a = attArr.optJSONObject(j) ?: return@mapNotNull null
+                        val rPath = a.optString("path", "").trim()
+                        val aName = a.optString("name", "").trim().ifBlank {
+                            rPath.replace('\\', '/').substringAfterLast('/')
+                        }
+                        if (aName.isBlank() && rPath.isBlank()) null
+                        else MessageAttachment(fileName = aName, remotePath = rPath)
                     }
                     ChatMessage(
                         id = o.optString("id", java.util.UUID.randomUUID().toString()),
                         isUser = o.optBoolean("is_user", false),
                         text = o.optString("text", ""),
+                        attachments = attachments,
                         tools = tools,
                         isStreaming = false,
                         meta = o.optString("meta", ""),
-                        timestamp = o.optLong("timestamp", System.currentTimeMillis())
+                        timestamp = o.optLong("timestamp", System.currentTimeMillis()),
+                        tokenCount = o.optInt("token_count", 0)
                     )
                 }
                 src to list
@@ -878,9 +1030,128 @@ class GatewayClient {
         }
     }
 
+    private fun parseServerCacheStats(json: JSONObject): ServerCacheStats {
+        val bucketsObj = json.optJSONObject("buckets")
+        val buckets = linkedMapOf<Int, ServerCacheBucket>()
+        listOf(0, 7, 30, 90).forEach { d ->
+            val b = bucketsObj?.optJSONObject(d.toString())
+            if (b != null) {
+                buckets[d] = ServerCacheBucket(
+                    days = d,
+                    count = b.optInt("count", 0),
+                    bytes = b.optLong("bytes", 0L)
+                )
+            }
+        }
+        return ServerCacheStats(
+            ok = true,
+            uploadsCount = json.optInt("uploads_count", 0),
+            uploadsBytes = json.optLong("uploads_bytes", 0L),
+            runsCount = json.optInt("runs_count", 0),
+            runsBytes = json.optLong("runs_bytes", 0L),
+            totalCount = json.optInt("total_count", 0),
+            totalBytes = json.optLong("total_bytes", 0L),
+            buckets = buckets
+        )
+    }
+
+    suspend fun fetchServerCacheStats(server: ServerProfile): ServerCacheStats = withContext(Dispatchers.IO) {
+        try {
+            val (code, json) = requestJson(server, "/api/cache/stats", readTimeoutMs = 10000)
+            if (code == 404) {
+                return@withContext ServerCacheStats(ok = false, error = "服务端网关尚未更新到 v5.2.3，请先运行 update-vps.sh")
+            }
+            if (code !in 200..299 || !json.optBoolean("ok", false)) {
+                return@withContext ServerCacheStats(ok = false, error = json.optString("error", "读取服务器缓存信息失败"))
+            }
+            parseServerCacheStats(json)
+        } catch (e: Exception) {
+            ServerCacheStats(ok = false, error = e.message ?: "无法获取服务器缓存信息")
+        }
+    }
+
+    suspend fun cleanServerCache(server: ServerProfile, olderThanDays: Int): Result<ServerCacheCleanResult> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val payload = JSONObject().put("older_than_days", olderThanDays.coerceAtLeast(0))
+                val (code, json) = requestJson(server, "/api/cache/clean", "POST", payload, readTimeoutMs = 30000)
+                if (code == 404) {
+                    throw IllegalStateException("服务端网关尚未更新到 v5.2.3，请先运行 update-vps.sh")
+                }
+                if (code !in 200..299 || !json.optBoolean("ok", false)) {
+                    throw IllegalStateException(json.optString("error", "清理服务器缓存失败"))
+                }
+                val statsJson = json.optJSONObject("stats")
+                val updatedStats = if (statsJson != null) parseServerCacheStats(statsJson) else ServerCacheStats()
+                ServerCacheCleanResult(
+                    olderThanDays = json.optInt("older_than_days", olderThanDays),
+                    deletedCount = json.optInt("deleted_count", 0),
+                    freedBytes = json.optLong("freed_bytes", 0L),
+                    stats = updatedStats
+                )
+            }
+        }
+
+    suspend fun fetchActiveRuns(server: ServerProfile): List<ActiveRunSummary> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (code, json) = requestJson(server, "/api/runs", readTimeoutMs = 8000)
+            if (code !in 200..299 || !json.optBoolean("ok", false)) return@runCatching emptyList()
+            val arr = json.optJSONArray("runs") ?: return@runCatching emptyList()
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val rid = o.optString("run_id").trim()
+                if (rid.isBlank()) return@mapNotNull null
+                ActiveRunSummary(
+                    runId = rid,
+                    conversationId = o.optString("conversation_id"),
+                    project = o.optString("project"),
+                    done = o.optBoolean("done", true)
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
     suspend fun cancelRun(server: ServerProfile, runId: String) = withContext(Dispatchers.IO) {
         runCatching {
             requestJson(server, "/api/chat/cancel", "POST", JSONObject().put("run_id", runId), readTimeoutMs = 5000)
+        }
+    }
+
+    suspend fun respondToPermission(
+        server: ServerProfile,
+        requestId: String,
+        optionId: String = "",
+        cancelled: Boolean = false
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject()
+                .put("request_id", requestId)
+                .put("option_id", optionId)
+                .put("cancelled", cancelled)
+            val (code, json) = requestJson(server, "/api/chat/permission", "POST", payload, readTimeoutMs = 10000)
+            if (code !in 200..299 || !json.optBoolean("ok", false)) {
+                throw IllegalStateException(json.optString("error", json.optString("message", "提交审批失败")))
+            }
+        }
+    }
+
+    suspend fun respondToElicitation(
+        server: ServerProfile,
+        requestId: String,
+        action: String = "accept",
+        content: JSONObject? = null
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject()
+                .put("request_id", requestId)
+                .put("action", action)
+            if (content != null) {
+                payload.put("content", content)
+            }
+            val (code, json) = requestJson(server, "/api/chat/elicitation", "POST", payload, readTimeoutMs = 10000)
+            if (code !in 200..299 || !json.optBoolean("ok", false)) {
+                throw IllegalStateException(json.optString("error", json.optString("message", "提交选择失败")))
+            }
         }
     }
 
@@ -930,6 +1201,107 @@ class GatewayClient {
                 json.optString("path")
             }
         }
+
+    suspend fun downloadRawFile(
+        server: ServerProfile,
+        remotePath: String,
+        project: String,
+        cacheDir: File,
+        forceRefresh: Boolean = false
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanRemote = remotePath.trim()
+            if (cleanRemote.isBlank()) throw IllegalArgumentException("文件路径为空")
+            cacheDir.mkdirs()
+
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest("${server.id}|$project|$cleanRemote".toByteArray(Charsets.UTF_8))
+                .take(6)
+                .joinToString("") { "%02x".format(it) }
+
+            val rawGuessName = cleanRemote
+                .substringBefore('#')
+                .substringBefore('?')
+                .replace('\\', '/')
+                .substringAfterLast('/')
+                .ifBlank { "file.bin" }
+            val safeGuess = rawGuessName.replace(Regex("[^a-zA-Z0-9._\\-\\u4e00-\\u9fa5]"), "_").takeLast(64)
+            val cachedMatch = cacheDir.listFiles()?.firstOrNull {
+                it.isFile && it.length() > 0L && it.name.startsWith("${digest}_") && !it.name.endsWith(".etag") && !it.name.endsWith(".part")
+            }
+            val etagFile = File(cacheDir, "${digest}.etag")
+            val isImmutableUpload = cleanRemote.replace('\\', '/').contains(".agy-sync/uploads/", ignoreCase = true)
+            if (!forceRefresh && isImmutableUpload && cachedMatch != null) {
+                return@runCatching cachedMatch
+            }
+            val savedEtag = if (!forceRefresh && cachedMatch != null && etagFile.isFile) {
+                runCatching { etagFile.readText(Charsets.UTF_8).trim() }.getOrNull().orEmpty()
+            } else ""
+
+            val qPath = URLEncoder.encode(cleanRemote, "UTF-8")
+            val qProj = URLEncoder.encode(project, "UTF-8")
+            val endpoint = if (project.isNotBlank()) {
+                "/api/file/raw?path=$qPath&project=$qProj"
+            } else {
+                "/api/file/raw?path=$qPath"
+            }
+            val conn = openConnection(server, endpoint, "GET", connectTimeoutMs = 10000, readTimeoutMs = 60000)
+            conn.setRequestProperty("Accept", "*/*")
+            if (savedEtag.isNotBlank()) {
+                conn.setRequestProperty("If-None-Match", savedEtag)
+            }
+            try {
+                val code = conn.responseCode
+                if (code == 304 && cachedMatch != null && cachedMatch.isFile) {
+                    return@runCatching cachedMatch
+                }
+                if (code !in 200..299) {
+                    val errText = (conn.errorStream ?: conn.inputStream)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                    val errMsg = try {
+                        JSONObject(errText).optString("error").ifBlank { errText }
+                    } catch (_: Exception) {
+                        errText
+                    }
+                    if (code == 404 && errMsg.contains("未知路径")) {
+                        throw IllegalStateException("服务端网关尚未更新重启，请先更新并重启 server.py")
+                    }
+                    throw IllegalStateException(errMsg.ifBlank { "拉取文件失败 (HTTP $code)" })
+                }
+                val headerName = conn.getHeaderField("X-File-Name")?.let {
+                    runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull()
+                }?.takeIf { it.isNotBlank() }
+                val finalBase = (headerName ?: safeGuess)
+                    .replace(Regex("[^a-zA-Z0-9._\\-\\u4e00-\\u9fa5]"), "_")
+                    .takeLast(64)
+                    .ifBlank { "file.bin" }
+                val targetFile = File(cacheDir, "${digest}_$finalBase")
+                val tmpFile = File(cacheDir, "${digest}_$finalBase.part")
+                conn.inputStream.use { input ->
+                    FileOutputStream(tmpFile).use { out ->
+                        input.copyTo(out, bufferSize = 32768)
+                    }
+                }
+                if (targetFile.exists()) targetFile.delete()
+                if (!tmpFile.renameTo(targetFile)) {
+                    tmpFile.copyTo(targetFile, overwrite = true)
+                    tmpFile.delete()
+                }
+                val newEtag = conn.getHeaderField("ETag")?.trim().orEmpty()
+                if (newEtag.isNotBlank()) {
+                    runCatching { etagFile.writeText(newEtag, Charsets.UTF_8) }
+                }
+                targetFile
+            } catch (e: Exception) {
+                if (cachedMatch != null && cachedMatch.isFile && !forceRefresh) {
+                    cachedMatch
+                } else {
+                    throw e
+                }
+            } finally {
+                conn.disconnect()
+            }
+        }
+    }
 
     suspend fun fetchVcdWaveform(server: ServerProfile, project: String, relPath: String): Result<VcdWaveformData> =
         withContext(Dispatchers.IO) {
@@ -986,6 +1358,9 @@ class GatewayClient {
             connectTimeoutMs = 10000,
             readTimeoutMs = 0
         )
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion {
+            runCatching { conn.disconnect() }
+        }
         try {
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
@@ -1003,7 +1378,7 @@ class GatewayClient {
             BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
                 var ev = "message"
                 val buf = StringBuilder()
-                while (true) {
+                while (isActive) {
                     val line = reader.readLine() ?: break
                     when {
                         line.startsWith("event:") -> ev = line.removePrefix("event:").trim()
@@ -1030,9 +1405,13 @@ class GatewayClient {
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            if (!isActive) throw CancellationException("Terminal stream cancelled")
             onError(e.message ?: "终端流式连接中断")
         } finally {
+            cancelHandle?.dispose()
             conn.disconnect()
         }
     }
@@ -1055,6 +1434,9 @@ class GatewayClient {
             connectTimeoutMs = 10000,
             readTimeoutMs = 0 // infinite read timeout while streaming long agent turns
         )
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion {
+            runCatching { conn.disconnect() }
+        }
         try {
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
@@ -1093,9 +1475,13 @@ class GatewayClient {
             BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
                 readChatSseStream(reader, onEvent)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            if (!isActive) throw CancellationException("Chat stream cancelled")
             onEvent(StreamEvent.Disconnected(e.message ?: "流式连接中断", canResume = true))
         } finally {
+            cancelHandle?.dispose()
             conn.disconnect()
         }
     }
@@ -1113,6 +1499,9 @@ class GatewayClient {
             connectTimeoutMs = 10000,
             readTimeoutMs = 0
         )
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion {
+            runCatching { conn.disconnect() }
+        }
         try {
             conn.setRequestProperty("Accept", "text/event-stream")
             val code = conn.responseCode
@@ -1128,9 +1517,13 @@ class GatewayClient {
             BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
                 readChatSseStream(reader, onEvent)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            if (!isActive) throw CancellationException("Resume stream cancelled")
             onEvent(StreamEvent.Disconnected(e.message ?: "重连中断", canResume = true))
         } finally {
+            cancelHandle?.dispose()
             conn.disconnect()
         }
     }
@@ -1176,7 +1569,17 @@ class GatewayClient {
             val json = JSONObject(data)
             val seq = if (sseId > 0) sseId else json.optInt("_seq", 0)
             when (event) {
-                "run_started" -> onEvent(StreamEvent.RunStarted(json.optString("run_id"), seq))
+                "run_started" -> onEvent(
+                    StreamEvent.RunStarted(
+                        runId = json.optString("run_id"),
+                        mode = json.optString("mode"),
+                        planSoftGuard = json.optBoolean("plan_soft_guard", false),
+                        checkpointRef = json.optString("checkpoint_ref"),
+                        checkpointKind = json.optString("checkpoint_kind"),
+                        checkpointProject = json.optString("checkpoint_project"),
+                        seq = seq
+                    )
+                )
                 "agy" -> onEvent(StreamEvent.AgyEvent(json, seq))
                 "stderr" -> onEvent(StreamEvent.StderrLine(json.optString("text"), seq))
                 "raw" -> onEvent(StreamEvent.RawLine(json.optString("text"), seq))
@@ -1186,6 +1589,106 @@ class GatewayClient {
                         conversationId = json.optString("conversation_id"),
                         stderrSummary = json.optString("stderr_summary"),
                         title = json.optString("title"),
+                        checkpointRef = json.optString("checkpoint_ref"),
+                        checkpointKind = json.optString("checkpoint_kind"),
+                        checkpointProject = json.optString("checkpoint_project"),
+                        seq = seq
+                    )
+                )
+                "permission_request" -> {
+                    val optsArr = json.optJSONArray("options")
+                    val opts = if (optsArr == null) emptyList() else (0 until optsArr.length()).mapNotNull { i ->
+                        val o = optsArr.optJSONObject(i) ?: return@mapNotNull null
+                        val oid = o.optString("option_id").trim()
+                        if (oid.isBlank()) null else PermissionOptionItem(
+                            optionId = oid,
+                            name = o.optString("name").ifBlank { oid },
+                            kind = o.optString("kind")
+                        )
+                    }
+                    onEvent(
+                        StreamEvent.PermissionRequest(
+                            request = PendingPermissionRequest(
+                                runId = json.optString("run_id"),
+                                requestId = json.optString("request_id"),
+                                toolName = json.optString("tool_name", "command"),
+                                kind = json.optString("kind"),
+                                title = json.optString("title", "请求执行操作"),
+                                command = json.optString("command"),
+                                targetPath = json.optString("target_path"),
+                                detail = json.optString("detail"),
+                                options = opts
+                            ),
+                            seq = seq
+                        )
+                    )
+                }
+                "permission_resolved" -> onEvent(
+                    StreamEvent.PermissionResolved(
+                        requestId = json.optString("request_id"),
+                        optionId = json.optString("option_id"),
+                        cancelled = json.optBoolean("cancelled", false),
+                        seq = seq
+                    )
+                )
+                "elicitation_request" -> {
+                    val fieldsArr = json.optJSONArray("fields")
+                    val fields = if (fieldsArr == null) emptyList() else (0 until fieldsArr.length()).mapNotNull { i ->
+                        val f = fieldsArr.optJSONObject(i) ?: return@mapNotNull null
+                        val key = f.optString("key").trim()
+                        if (key.isBlank()) return@mapNotNull null
+                        val optsArr = f.optJSONArray("options")
+                        val opts = if (optsArr == null) emptyList() else (0 until optsArr.length()).mapNotNull { j ->
+                            val o = optsArr.optJSONObject(j) ?: return@mapNotNull null
+                            val v = o.optString("value")
+                            if (v.isBlank()) null else ElicitationOption(
+                                value = v,
+                                label = o.optString("label").ifBlank { v },
+                                description = o.optString("description"),
+                                recommended = o.optBoolean("recommended", false)
+                            )
+                        }
+                        val kind = f.optString("kind", "single_select")
+                        val defRaw = f.opt("default")
+                        val defStr = when (defRaw) {
+                            is String -> defRaw
+                            is Number -> defRaw.toString()
+                            else -> ""
+                        }
+                        val defBool = defRaw as? Boolean
+                        val defMulti = if (defRaw is JSONArray) {
+                            (0 until defRaw.length()).mapNotNull { k -> defRaw.optString(k).takeIf { it.isNotBlank() } }
+                        } else emptyList()
+                        ElicitationField(
+                            key = key,
+                            title = f.optString("title").ifBlank { key },
+                            description = f.optString("description"),
+                            kind = kind,
+                            required = f.optBoolean("required", false),
+                            allowCustom = f.optBoolean("allow_custom", false),
+                            defaultValue = defStr,
+                            defaultBool = defBool,
+                            defaultMulti = defMulti,
+                            options = opts
+                        )
+                    }
+                    onEvent(
+                        StreamEvent.ElicitationRequest(
+                            request = PendingElicitationRequest(
+                                runId = json.optString("run_id"),
+                                requestId = json.optString("request_id"),
+                                message = json.optString("message"),
+                                fields = fields,
+                                isLocalFallback = false
+                            ),
+                            seq = seq
+                        )
+                    )
+                }
+                "elicitation_resolved" -> onEvent(
+                    StreamEvent.ElicitationResolved(
+                        requestId = json.optString("request_id"),
+                        action = json.optString("action"),
                         seq = seq
                     )
                 )

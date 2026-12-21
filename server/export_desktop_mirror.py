@@ -90,6 +90,88 @@ def extract_branch_titles_from_raw(raw: bytes | None) -> dict[str, str]:
     return titles
 
 
+MIRROR_SCHEMA_VERSION = 2
+_HYDRATE_TYPES = {"USER_INPUT", "PLANNER_RESPONSE", "AGENT_RESPONSE"}
+
+
+def _needs_content_hydration(rec: dict) -> bool:
+    if rec.get("type") not in _HYDRATE_TYPES:
+        return False
+    tf = rec.get("truncated_fields") or []
+    if isinstance(tf, list) and "content" in tf:
+        return True
+    return "<truncated " in str(rec.get("content") or "")
+
+
+def _write_hydrated_transcript(src_t: pathlib.Path, dst_t: pathlib.Path) -> None:
+    """Copy compact transcript.jsonl while restoring full untruncated chat content from transcript_full.jsonl.
+    Keeps huge raw tool outputs compact so Syncthing stays fast, while zero user/AI text is ever lost!
+    """
+    dst_t.parent.mkdir(parents=True, exist_ok=True)
+    full_t = src_t.with_name("transcript_full.jsonl")
+    raw_compact = src_t.read_text(encoding="utf-8", errors="replace")
+    if "<truncated " not in raw_compact or not full_t.is_file():
+        tmp = dst_t.with_suffix(".jsonl.tmp")
+        tmp.write_text(raw_compact, encoding="utf-8")
+        os.replace(tmp, dst_t)
+        return
+
+    compact_lines = raw_compact.splitlines()
+    full_lines = full_t.read_text(encoding="utf-8", errors="replace").splitlines()
+    full_by_step: dict[tuple[str, object], dict] | None = None
+
+    out_lines: list[str] = []
+    for idx, line in enumerate(compact_lines):
+        if "<truncated " not in line:
+            out_lines.append(line)
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            out_lines.append(line)
+            continue
+        if not isinstance(rec, dict) or not _needs_content_hydration(rec):
+            out_lines.append(line)
+            continue
+
+        full_rec = None
+        if idx < len(full_lines):
+            try:
+                cand = json.loads(full_lines[idx])
+                if isinstance(cand, dict) and cand.get("type") == rec.get("type") and cand.get("step_index") == rec.get("step_index"):
+                    full_rec = cand
+            except Exception:
+                pass
+        if full_rec is None:
+            if full_by_step is None:
+                full_by_step = {}
+                for fl in full_lines:
+                    try:
+                        fr = json.loads(fl)
+                        if isinstance(fr, dict) and fr.get("type") in _HYDRATE_TYPES:
+                            full_by_step[(str(fr.get("type")), fr.get("step_index"))] = fr
+                    except Exception:
+                        pass
+            full_rec = full_by_step.get((str(rec.get("type")), rec.get("step_index")))
+
+        if full_rec is not None and isinstance(full_rec.get("content"), str):
+            rec["content"] = full_rec["content"]
+            if isinstance(rec.get("truncated_fields"), list):
+                rec["truncated_fields"] = [f for f in rec["truncated_fields"] if f != "content"]
+            out_lines.append(json.dumps(rec, ensure_ascii=False))
+        else:
+            out_lines.append(line)
+
+    tmp = dst_t.with_suffix(".jsonl.tmp")
+    tmp.write_text("\n".join(out_lines) + ("\n" if out_lines else ""), encoding="utf-8")
+    os.replace(tmp, dst_t)
+    latest_mt = max(src_t.stat().st_mtime, full_t.stat().st_mtime)
+    try:
+        os.utime(dst_t, (latest_mt, latest_mt))
+    except Exception:
+        pass
+
+
 def export_mirror(workspace_root: pathlib.Path, force: bool = False) -> tuple[bool, int, int, int]:
     desktop_dir = pathlib.Path.home() / ".gemini" / "antigravity"
     src_db = desktop_dir / "conversation_summaries.db"
@@ -107,11 +189,16 @@ def export_mirror(workspace_root: pathlib.Path, force: bool = False) -> tuple[bo
         latest_mtime = max(latest_mtime, wal.stat().st_mtime)
 
     prev_mtime = 0.0
+    prev_schema = 0
     if state_file.exists() and not force:
         try:
-            prev_mtime = float(json.loads(state_file.read_text(encoding="utf-8")).get("db_mtime", 0.0))
+            st_obj = json.loads(state_file.read_text(encoding="utf-8"))
+            prev_mtime = float(st_obj.get("db_mtime", 0.0))
+            prev_schema = int(st_obj.get("schema_version", 0))
         except Exception:
             prev_mtime = 0.0
+            prev_schema = 0
+    schema_upgrade = prev_schema < MIRROR_SCHEMA_VERSION
 
     dst_db = mirror_dir / "conversation_summaries.db"
     tmp_db = mirror_dir / "conversation_summaries.db.tmp"
@@ -243,7 +330,8 @@ def export_mirror(workspace_root: pathlib.Path, force: bool = False) -> tuple[bo
             dst_conn.close()
         os.replace(tmp_db, dst_db)
 
-    # Incrementally mirror only changed transcript.jsonl files (main + ALL side branches!)
+    # Incrementally mirror only changed transcript.jsonl files (main + ALL side branches!),
+    # automatically restoring full untruncated user/AI text from transcript_full.jsonl!
     brain_dst = mirror_dir / "brain"
     copied_transcripts = 0
     if brain_src.exists():
@@ -251,16 +339,20 @@ def export_mirror(workspace_root: pathlib.Path, force: bool = False) -> tuple[bo
             src_t = brain_src / cid / ".system_generated" / "logs" / "transcript.jsonl"
             if not src_t.is_file():
                 continue
+            full_t = src_t.with_name("transcript_full.jsonl")
+            src_latest_mt = src_t.stat().st_mtime
+            if full_t.is_file():
+                src_latest_mt = max(src_latest_mt, full_t.stat().st_mtime)
             dst_t = brain_dst / cid / ".system_generated" / "logs" / "transcript.jsonl"
-            if force or (not dst_t.exists()) or (src_t.stat().st_mtime > dst_t.stat().st_mtime + 0.5) or (src_t.stat().st_size != dst_t.stat().st_size):
-                dst_t.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_t, dst_t)
+            if force or schema_upgrade or (not dst_t.exists()) or (src_latest_mt > dst_t.stat().st_mtime + 0.5):
+                _write_hydrated_transcript(src_t, dst_t)
                 copied_transcripts += 1
 
-    if db_updated or copied_transcripts > 0:
+    if db_updated or copied_transcripts > 0 or schema_upgrade:
         state_file.write_text(
             json.dumps(
                 {
+                    "schema_version": MIRROR_SCHEMA_VERSION,
                     "db_mtime": latest_mtime,
                     "exported_at": int(time.time() * 1000),
                     "conversation_count": len(export_rows),
